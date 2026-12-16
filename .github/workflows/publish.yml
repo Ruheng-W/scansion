@@ -1,11 +1,11 @@
-name: Publish to PyPI
+name: Build & Publish to PyPI
 
 on:
   release:
     types: [published]
 
 jobs:
-  build-sdist:
+  build_sdist:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,17 +20,18 @@ jobs:
           name: dist-sdist
           path: dist/*.tar.gz
 
-  build-wheels:
+  build_wheels:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - uses: pypa/cibuildwheel@v2.22
+      - uses: pypa/cibuildwheel@v2.23.3
         env:
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-*"
-          CIBW_SKIP: "*-musllinux_* pp*"
+          CIBW_ARCHS_LINUX: x86_64
+          CIBW_SKIP: "*-musllinux_* pp* *-manylinux_i686"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
       - uses: actions/upload-artifact@v4
         with:
@@ -38,7 +39,7 @@ jobs:
           path: wheelhouse/*.whl
 
   publish:
-    needs: [build-sdist, build-wheels]
+    needs: [build_sdist, build_wheels]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
