@@ -1,0 +1,198 @@
+"""High-level Python API for SCANSION."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .io import write_gtf, write_proteins_fasta
+
+
+@dataclass
+class GenePrediction:
+    gene_id: str
+    chrom: str
+    strand: str
+    exons: List[Tuple[int, int]]  # 1-based inclusive CDS intervals sorted ascending
+    score: float
+
+    @property
+    def start(self) -> int:
+        return self.exons[0][0]
+
+    @property
+    def end(self) -> int:
+        return self.exons[-1][1]
+
+    @property
+    def cds_length(self) -> int:
+        return sum(e - s + 1 for s, e in self.exons)
+
+
+@dataclass
+class AnnotationDiagnostics:
+    total_bp: int = 0
+    mean_gc: float = 0.0
+    gc_bins: int = 1
+    splicing_enabled: bool = False
+    rbs_enabled: bool = False
+    operon_overlap_enabled: bool = False
+    alt_starts_enabled: bool = False
+    n_stage0_seeds: int = 0
+    n_stage0_exon_seeds: int = 0
+    em_iters_run: int = 0
+    intron_median_bp: float = 0.0
+    n_genes_raw: int = 0
+    n_genes_decoy: int = 0
+    fdr_score_threshold: float = 0.0
+    n_genes_final: int = 0
+    wall_sec: float = 0.0
+
+
+@dataclass
+class AnnotationResult:
+    genes: List[GenePrediction] = field(default_factory=list)
+    diagnostics: AnnotationDiagnostics = field(default_factory=AnnotationDiagnostics)
+    gff3_path: Optional[Path] = None
+
+
+def _locate_core_binary() -> Path:
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = [
+        pkg_dir / "bin" / "scansion-core",
+        pkg_dir.parent.parent / "scansion-core",
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("scansion-core")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        "Native scansion-core binary not found. Reinstall with `pip install --no-build-isolation .`."
+    )
+
+
+def _parse_gff3_predictions(gff3_path: Path) -> List[GenePrediction]:
+    genes: Dict[str, GenePrediction] = {}
+    tx_to_gene: Dict[str, str] = {}
+    with open(gff3_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 9:
+                continue
+            chrom, _, ftype, s_str, e_str, score_str, strand, _, attrs = parts
+            amap = {}
+            for tok in attrs.split(";"):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    amap[k] = v
+            if ftype == "gene":
+                gid = amap.get("ID", "")
+                sc = float(score_str) if score_str != "." else 0.0
+                genes[gid] = GenePrediction(gene_id=gid, chrom=chrom, strand=strand, exons=[], score=sc)
+            elif ftype == "mRNA":
+                tid = amap.get("ID", "")
+                pid = amap.get("Parent", "")
+                tx_to_gene[tid] = pid
+            elif ftype == "CDS":
+                pid = amap.get("Parent", "")
+                gid = tx_to_gene.get(pid, pid)
+                if gid in genes:
+                    genes[gid].exons.append((int(s_str), int(e_str)))
+    out = list(genes.values())
+    for g in out:
+        g.exons.sort()
+    return out
+
+
+def annotate(
+    genome_fasta: str | Path,
+    output_gff3: Optional[str | Path] = None,
+    *,
+    rna: Optional[str | Path] = None,
+    proteins: Optional[str | Path] = None,
+    output_gtf: Optional[str | Path] = None,
+    output_proteins: Optional[str | Path] = None,
+    fdr: float = 0.05,
+    threads: int = 0,
+    allow_partial: bool = True,
+) -> AnnotationResult:
+    """Annotate eukaryotic or prokaryotic genes from raw genomic FASTA (zero retraining).
+
+    Operates cleanly across three seamlessly unified evidence modes under ONE core model:
+      - ab initio (rna=None, proteins=None)
+      - + RNA-seq / isoform evidence (rna=<WEFT GTF/GFF3 or splice-junction TSV>)
+      - + Protein-homology evidence (proteins=<PARALLAX BLAST6 TSV or spliced GFF3>)
+    """
+    core_bin = _locate_core_binary()
+    genome_path = Path(genome_fasta)
+    if not genome_path.is_file():
+        raise FileNotFoundError(f"Genome FASTA not found: {genome_path}")
+
+    with tempfile.TemporaryDirectory(prefix="scansion_") as td:
+        td_path = Path(td)
+        gff_out = Path(output_gff3) if output_gff3 is not None else (td_path / "predictions.gff3")
+        gff_out.parent.mkdir(parents=True, exist_ok=True)
+        diag_path = td_path / "diag.json"
+
+        cmd = [
+            str(core_bin),
+            "-i", str(genome_path),
+            "-o", str(gff_out),
+            "--diag", str(diag_path),
+            "--fdr", str(fdr),
+        ]
+        if rna is not None:
+            cmd += ["--rna", str(rna)]
+        if proteins is not None:
+            cmd += ["--proteins", str(proteins)]
+        if threads > 0:
+            cmd += ["-t", str(threads)]
+        if not allow_partial:
+            cmd.append("--no-partial")
+
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"scansion-core exited with {proc.returncode}:\n{proc.stderr}")
+
+        genes = _parse_gff3_predictions(gff_out)
+        diag_dict = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.is_file() else {}
+        diag = AnnotationDiagnostics(**{k: v for k, v in diag_dict.items() if hasattr(AnnotationDiagnostics, k)})
+
+        if output_gtf is not None:
+            write_gtf(genes, output_gtf)
+        if output_proteins is not None:
+            write_proteins_fasta(genes, genome_path, output_proteins)
+
+        return AnnotationResult(
+            genes=genes,
+            diagnostics=diag,
+            gff3_path=Path(output_gff3) if output_gff3 is not None else None,
+        )
+
+
+def predict_genes(
+    sequences: Dict[str, str],
+    *,
+    fdr: float = 0.05,
+    threads: int = 0,
+    allow_partial: bool = True,
+) -> AnnotationResult:
+    """In-memory convenience wrapper accepting `{contig_name: dna_string}`."""
+    with tempfile.TemporaryDirectory(prefix="scansion_mem_") as td:
+        fa = Path(td) / "input.fa"
+        with open(fa, "w", encoding="utf-8") as fh:
+            for name, seq in sequences.items():
+                fh.write(f">{name}\n")
+                for i in range(0, len(seq), 80):
+                    fh.write(seq[i : i + 80] + "\n")
+        return annotate(fa, fdr=fdr, threads=threads, allow_partial=allow_partial)

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scansion"
+version = "1.0.0"
+description = "Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "Alexander Tarashansky", email = "atarashansky@openevidence.com" },
+]
+keywords = ["genomics", "gene-prediction", "genome-annotation", "bioinformatics", "splicing"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+  "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+cuda = ["torch>=2.1"]
+dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
+
+[project.scripts]
+scansion = "scansion.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+scansion = ["_core/*.hpp", "_core/*.cpp", "bin/scansion-core*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

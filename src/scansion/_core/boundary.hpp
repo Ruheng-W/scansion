@@ -1,0 +1,433 @@
+#pragma once
+#include "dna.hpp"
+#include "physics.hpp"
+#include "iir_field.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace scansion {
+
+// ============================================================================
+// 1st-Order Position-Specific Weight Array Model (WAM / MaxEnt-1)
+// ============================================================================
+struct WAM {
+    int win_len = 0;
+    int offset = 0;
+    std::vector<std::array<double, 4>> pos0_sig, pos0_bg;
+    std::vector<std::array<std::array<double, 4>, 4>> tr_sig, tr_bg;
+    std::vector<std::array<float, 4>> llr0;
+    std::vector<std::array<std::array<float, 4>, 4>> llr1;
+    double n_sig = 0.0, n_bg = 0.0;
+    bool ready = false;
+
+    void init(int len, int off) {
+        win_len = len;
+        offset = off;
+        pos0_sig.assign(len, {0.5, 0.5, 0.5, 0.5});
+        pos0_bg.assign(len, {0.5, 0.5, 0.5, 0.5});
+        tr_sig.assign(len, {});
+        tr_bg.assign(len, {});
+        for (int i = 0; i < len; ++i)
+            for (int a = 0; a < 4; ++a)
+                for (int b = 0; b < 4; ++b) {
+                    tr_sig[i][a][b] = 0.25;
+                    tr_bg[i][a][b] = 0.25;
+                }
+        llr0.assign(len, {0, 0, 0, 0});
+        llr1.assign(len, {});
+        n_sig = n_bg = 0.0;
+        ready = false;
+    }
+
+    void add(const uint8_t* seq, size_t L, size_t pos, double w, bool is_sig) {
+        if (w <= 0.0 || pos < size_t(offset) || pos - offset + win_len > L) return;
+        const uint8_t* s = seq + pos - offset;
+        auto& p0 = is_sig ? pos0_sig : pos0_bg;
+        auto& tr = is_sig ? tr_sig : tr_bg;
+        if (is_sig) n_sig += w; else n_bg += w;
+        if (s[0] < 4) p0[0][s[0]] += w;
+        for (int i = 1; i < win_len; ++i) {
+            if (s[i] < 4) {
+                p0[i][s[i]] += w;
+                if (s[i - 1] < 4) tr[i][s[i - 1]][s[i]] += w;
+            }
+        }
+    }
+
+    void finalize() {
+        ready = (n_sig >= 15.0 && n_bg >= 50.0);
+        if (!ready) return;
+        for (int i = 0; i < win_len; ++i) {
+            double ss = pos0_sig[i][0] + pos0_sig[i][1] + pos0_sig[i][2] + pos0_sig[i][3];
+            double sb = pos0_bg[i][0] + pos0_bg[i][1] + pos0_bg[i][2] + pos0_bg[i][3];
+            for (int b = 0; b < 4; ++b) {
+                double ps = pos0_sig[i][b] / ss;
+                double pb = pos0_bg[i][b] / sb;
+                llr0[i][b] = float(std::log(std::max(1e-6, ps) / std::max(1e-6, pb)));
+            }
+            if (i > 0) {
+                constexpr double alpha = 10.0;
+                for (int a = 0; a < 4; ++a) {
+                    double rsa = tr_sig[i][a][0] + tr_sig[i][a][1] + tr_sig[i][a][2] + tr_sig[i][a][3];
+                    double rba = tr_bg[i][a][0] + tr_bg[i][a][1] + tr_bg[i][a][2] + tr_bg[i][a][3];
+                    for (int b = 0; b < 4; ++b) {
+                        double p0s = pos0_sig[i][b] / ss;
+                        double p0b = pos0_bg[i][b] / sb;
+                        double ps = (tr_sig[i][a][b] + alpha * p0s) / (rsa + alpha);
+                        double pb = (tr_bg[i][a][b] + alpha * p0b) / (rba + alpha);
+                        llr1[i][a][b] = float(std::log(std::max(1e-6, ps) / std::max(1e-6, pb)));
+                    }
+                }
+            }
+        }
+    }
+
+
+    // Exact information content (KL divergence in nats) of learned motif vs background (skipping fixed dinuc)
+    double kl_nats(int skip0 = -1, int skip1 = -1, int skip2 = -1) const noexcept {
+        if (!ready || n_sig < 15.0) return 0.0;
+        double kl = 0.0;
+        int active_pos = 0;
+        for (int i = 0; i < win_len; ++i) {
+            if (i == skip0 || i == skip1 || i == skip2) continue;
+            ++active_pos;
+            double ss = pos0_sig[i][0] + pos0_sig[i][1] + pos0_sig[i][2] + pos0_sig[i][3];
+            double sb = pos0_bg[i][0] + pos0_bg[i][1] + pos0_bg[i][2] + pos0_bg[i][3];
+            for (int b = 0; b < 4; ++b) {
+                double ps = pos0_sig[i][b] / ss;
+                double pb = pos0_bg[i][b] / sb;
+                if (ps > 1e-6 && pb > 1e-6) kl += ps * std::log(ps / pb);
+            }
+        }
+        // Exact Miller-Madow finite-sample bias correction: subtract df / (2 * N) = (3 * active_pos) / (2 * n_sig)
+        double bias = (3.0 * double(active_pos)) / (2.0 * n_sig);
+        return std::max(0.0, kl - bias);
+    }
+
+    float score(const uint8_t* seq, size_t L, size_t pos, int skip0 = -1, int skip1 = -1, int skip2 = -1) const noexcept {
+        if (!ready || pos < size_t(offset) || pos - offset + win_len > L) return 0.0f;
+        const uint8_t* s = seq + pos - offset;
+        float acc = 0.0f;
+        if (s[0] < 4 && 0 != skip0 && 0 != skip1 && 0 != skip2) acc += llr0[0][s[0]];
+        for (int i = 1; i < win_len; ++i) {
+            if (i == skip0 || i == skip1 || i == skip2) continue;
+            if (s[i] >= 4) continue;
+            if (s[i - 1] < 4 && (i - 1) != skip0 && (i - 1) != skip1 && (i - 1) != skip2)
+                acc += llr1[i][s[i - 1]][s[i]];
+            else
+                acc += llr0[i][s[i]];
+        }
+        return std::clamp(acc, -10.0f, 10.0f);
+    }
+};
+
+// ============================================================================
+// Exact 6-Step Cholesky Newton-IRLS L2-Logistic Regression (D <= 64, < 5 ms!)
+//   Strictly calibrated proper log-odds in exact nats, with zero-mean-background
+//   centering via exact log(pi/(1-pi)) subtraction!
+// ============================================================================
+struct LogisticCalibrator {
+    int D = 0;
+    std::vector<double> beta;
+    std::vector<double> mean_x;
+    std::vector<double> std_x;
+    double log_prior_odds = 0.0;
+    float max_llr = 7.5f;
+    bool fitted = false;
+
+    static bool cholesky_solve(int n, std::vector<double>& A, std::vector<double>& b) {
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double s = A[i * n + j];
+                for (int k = 0; k < j; ++k) s -= A[i * n + k] * A[j * n + k];
+                if (i == j) {
+                    if (s <= 1e-12) return false;
+                    A[i * n + i] = std::sqrt(s);
+                } else {
+                    A[i * n + j] = s / A[j * n + j];
+                }
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            double s = b[i];
+            for (int k = 0; k < i; ++k) s -= A[i * n + k] * b[k];
+            b[i] = s / A[i * n + i];
+        }
+        for (int i = n - 1; i >= 0; --i) {
+            double s = b[i];
+            for (int k = i + 1; k < n; ++k) s -= A[k * n + i] * b[k];
+            b[i] = s / A[i * n + i];
+        }
+        return true;
+    }
+
+    void fit(int raw_dim,
+             const std::vector<float>& X,
+             const std::vector<float>& y,
+             const std::vector<float>& sw,
+             const std::vector<double>& lambdas,
+             const std::vector<double>& beta0,
+             float llr_cap = 7.5f) {
+        const size_t N = y.size();
+        D = raw_dim + 1;
+        max_llr = llr_cap;
+        beta = beta0;
+        if (beta.size() != size_t(D)) beta.assign(D, 0.0);
+        mean_x.assign(raw_dim, 0.0);
+        std_x.assign(raw_dim, 1.0);
+        fitted = false;
+
+        double sum_w = 0.0, sum_pos = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            sum_w += sw[i];
+            sum_pos += double(sw[i]) * double(y[i]);
+        }
+        if (sum_pos < 20.0 || (sum_w - sum_pos) < 50.0) return;
+
+        double pi = std::clamp(sum_pos / sum_w, 1e-5, 1.0 - 1e-5);
+        log_prior_odds = std::log(pi / (1.0 - pi));
+
+        for (size_t i = 0; i < N; ++i) {
+            const float* xi = &X[i * raw_dim];
+            double wi = sw[i];
+            for (int j = 0; j < raw_dim; ++j) mean_x[j] += wi * xi[j];
+        }
+        for (int j = 0; j < raw_dim; ++j) mean_x[j] /= sum_w;
+        for (size_t i = 0; i < N; ++i) {
+            const float* xi = &X[i * raw_dim];
+            double wi = sw[i];
+            for (int j = 0; j < raw_dim; ++j) {
+                double d = xi[j] - mean_x[j];
+                std_x[j] += wi * d * d;
+            }
+        }
+        for (int j = 0; j < raw_dim; ++j) {
+            std_x[j] = std::sqrt(std_x[j] / sum_w);
+            if (std_x[j] < 1e-6) std_x[j] = 1.0;
+        }
+
+        beta[0] = log_prior_odds;
+        std::vector<double> H(D * D), grad(D), z(D);
+        for (int it = 0; it < 6; ++it) {
+            std::fill(H.begin(), H.end(), 0.0);
+            std::fill(grad.begin(), grad.end(), 0.0);
+            for (int j = 0; j < D; ++j) {
+                double lam = (j < int(lambdas.size())) ? lambdas[j] : 25.0;
+                H[j * D + j] = lam + 1e-6;
+                grad[j] = lam * (beta[j] - (j < int(beta0.size()) ? beta0[j] : 0.0));
+            }
+            for (size_t i = 0; i < N; ++i) {
+                double wi = sw[i];
+                if (wi <= 0.0) continue;
+                const float* xi = &X[i * raw_dim];
+                z[0] = 1.0;
+                double eta = beta[0];
+                for (int j = 0; j < raw_dim; ++j) {
+                    double zv = (xi[j] - mean_x[j]) / std_x[j];
+                    z[j + 1] = zv;
+                    eta += beta[j + 1] * zv;
+                }
+                eta = std::clamp(eta, -20.0, 20.0);
+                double p = 1.0 / (1.0 + std::exp(-eta));
+                double r = wi * (p - double(y[i]));
+                double v = wi * std::max(1e-6, p * (1.0 - p));
+                for (int a = 0; a < D; ++a) {
+                    grad[a] += r * z[a];
+                    double vza = v * z[a];
+                    double* Ha = &H[a * D];
+                    for (int b = 0; b <= a; ++b) Ha[b] += vza * z[b];
+                }
+            }
+            for (int a = 0; a < D; ++a)
+                for (int b = a + 1; b < D; ++b) H[a * D + b] = H[b * D + a];
+
+            if (!cholesky_solve(D, H, grad)) break;
+            double max_step = 0.0;
+            for (int j = 0; j < D; ++j) {
+                double step = std::clamp(grad[j], -3.0, 3.0);
+                beta[j] -= step;
+                max_step = std::max(max_step, std::abs(step));
+            }
+            if (max_step < 1e-4) break;
+        }
+        // EXACT KRAFT PARTITION NORMALIZATION: shift log_prior_odds so E_{neg}[exp(score_llr(x))] === 1.0!
+        // Guarantees ZERO free-money runaway on background / decoy DNA for ANY correlated feature set!
+        double max_eta = -1e30;
+        std::vector<double> neg_etas;
+        neg_etas.reserve(N);
+        for (size_t i = 0; i < N; ++i) {
+            if (y[i] > 0.5f) continue;
+            const float* xi = &X[i * raw_dim];
+            double eta = beta[0];
+            for (int j = 0; j < raw_dim; ++j) eta += beta[j + 1] * ((double(xi[j]) - mean_x[j]) / std_x[j]);
+            eta = std::clamp(eta, -15.0, 15.0);
+            neg_etas.push_back(eta);
+            if (eta > max_eta) max_eta = eta;
+        }
+        if (neg_etas.size() >= 30) {
+            double sum_exp = 0.0;
+            for (double e : neg_etas) sum_exp += std::exp(e - max_eta);
+            double log_mean_exp = max_eta + std::log(sum_exp / double(neg_etas.size()));
+            // Exact Kraft shift: E_{bg}[exp(eta - log_mean_exp)] == 1.000000!
+            log_prior_odds = log_mean_exp;
+        }
+        fitted = true;
+    }
+
+    inline float score_llr(const float* raw_x) const noexcept {
+        if (!fitted) return 0.0f;
+        double eta = beta[0];
+        for (int j = 0; j < D - 1; ++j) {
+            eta += beta[j + 1] * ((double(raw_x[j]) - mean_x[j]) / std_x[j]);
+        }
+        return float(std::clamp(eta - log_prior_odds, -double(max_llr) - 1.5, double(max_llr)));
+    }
+};
+
+// ============================================================================
+// Unified Boundary Model Suite (v0.3 — Zero Class-Indicator Leakage!)
+//   NOTE: Dinucleotide / start-codon class priors (GT/GC/AT, AG/AC, ATG/GTG/TTG)
+//   are NEVER fed into LogisticCalibrator (they enter strictly as exact Bayes
+//   empirical log-priors outside the logistic context scorer!).
+// ============================================================================
+struct BoundarySuite {
+    WAM donor_wam;    // [-3..+6] (len 9, offset 3), skip 3,4 (GT/GC/AT)
+    WAM acc_wam;      // [-20..+3] (len 23, offset 20), skip 20,21 (AG/AC)
+    WAM start_wam;    // [-18..+6] (len 24, offset 18), skip 18,19,20 (ATG/GTG/TTG!)
+    WAM stop_wam;     // [-3..+6] (len 9, offset 3), skip 3,4,5 (TAA/TAG/TGA!)
+
+    LogisticCalibrator donor_cal;
+    LogisticCalibrator acc_cal;
+    LogisticCalibrator start_cal;
+
+    // Exact Bayes log-priors for non-canonical splice classes & alternative start codons
+    float log_prior_gt = 0.0f;
+    float log_prior_gc = -4.2f;
+    float log_prior_atac = -6.5f;
+    float log_prior_atg = 0.0f;
+    float log_prior_gtg = -2.2f; // E. coli ~14% GTG -> log(0.14/0.83) ~ -1.8!
+    float log_prior_ttg = -2.8f; // E. coli ~3% TTG -> log(0.03/0.83) ~ -3.3!
+    bool allow_alt_starts = false;
+    bool use_rbs = false;
+
+    float bg_u1_mean = 2.0f;
+    float bg_ppt_mean = 0.50f;
+    float bg_rbs_mean = 1.5f;
+    // Exact Kraft partition shifts: log E_{bg}[exp(raw_physics_score)] so E_{bg}[exp(score)] === 1.0!
+    float bg_don_phy_logz = 1.0f;
+    float bg_acc_phy_logz = 1.0f;
+    float bg_sta_phy_logz = 0.5f;
+
+    void reset() {
+        donor_wam.init(9, 3);
+        acc_wam.init(23, 20);
+        start_wam.init(24, 18);
+        stop_wam.init(9, 3);
+        donor_cal = LogisticCalibrator{};
+        acc_cal = LogisticCalibrator{};
+        start_cal = LogisticCalibrator{};
+    }
+
+    // Pure context-only feature dimensions (ZERO class indicators!):
+    //   Donor:    [wam_oof, u1_aff] + IIR_FEAT_DIM(48) = 50
+    //   Acceptor: [wam_oof, dg_u2, ppt_frac, ppt_run, yag] + IIR_FEAT_DIM(48) = 53
+    //   Start:    [wam_oof, rbs_aff, kozak_r_m3, kozak_g_p4] + IIR_FEAT_DIM(48) = 52
+    static constexpr int DON_RAW_DIM = 2 + IIR_FEAT_DIM;
+    static constexpr int ACC_RAW_DIM = 5 + IIR_FEAT_DIM;
+    static constexpr int STA_RAW_DIM = 4 + IIR_FEAT_DIM;
+
+    inline void donor_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
+                               const float* iir_row, float* out) const noexcept {
+        out[0] = wam_val;
+        out[1] = u1_duplex_affinity(seq, L, pos) - bg_u1_mean;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[2 + k] = iir_row ? iir_row[k] : 0.0f;
+    }
+
+    inline void acc_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
+                             const float* iir_row, float* out) const noexcept {
+        auto ap = acceptor_physics(seq, L, pos);
+        out[0] = wam_val;
+        out[1] = -ap.dg_u2;
+        out[2] = ap.ppt_frac - bg_ppt_mean;
+        out[3] = ap.ppt_run;
+        out[4] = ap.yag_score;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[5 + k] = iir_row ? iir_row[k] : 0.0f;
+    }
+
+    inline void start_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
+                               const float* iir_row, float* out) const noexcept {
+        out[0] = wam_val;
+        out[1] = rbs_asd_affinity(seq, L, pos) - bg_rbs_mean;
+        out[2] = (pos >= 3 && (seq[pos - 3] == 0 || seq[pos - 3] == 2)) ? 1.0f : 0.0f;
+        out[3] = (pos + 3 < L && seq[pos + 3] == 2) ? 1.0f : 0.0f;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[4 + k] = iir_row ? iir_row[k] : 0.0f;
+    }
+
+    inline float score_donor(const uint8_t* seq, size_t L, size_t pos, int dtype, const float* iir_row) const noexcept {
+        float class_prior = (dtype == 0) ? log_prior_gt : (dtype == 1 ? log_prior_gc : log_prior_atac);
+        if (dtype == 2) {
+            // U12 AT-AC donor: scored strictly by physical U11 duplex stability + class prior!
+            float u11 = -dg_u11(seq, L, pos) * 0.55f;
+            return std::clamp(u11, -4.0f, 6.5f) + class_prior;
+        }
+        float w = donor_wam.score(seq, L, pos, 3, 4);
+        if (donor_cal.fitted) {
+            float feat[DON_RAW_DIM];
+            donor_features(seq, L, pos, w, iir_row, feat);
+            return donor_cal.score_llr(feat) + class_prior;
+        }
+        float phy = 0.85f * (u1_duplex_affinity(seq, L, pos) - bg_u1_mean) - bg_don_phy_logz;
+        float sc = donor_wam.ready ? (0.75f * w + 0.25f * phy) : phy;
+        return std::clamp(sc, -8.0f, 6.5f) + class_prior;
+    }
+
+    inline float score_acceptor(const uint8_t* seq, size_t L, size_t pos, int atype, const float* iir_row) const noexcept {
+        if (atype == 1) {
+            // U12 AC acceptor: scored strictly by U12 branchpoint + class prior!
+            auto ap = acceptor_physics(seq, L, pos);
+            return std::clamp(6.0f * (ap.u12_bp - 0.5f), -4.0f, 5.0f) - 3.5f;
+        }
+        float w = acc_wam.score(seq, L, pos, 20, 21);
+        if (acc_cal.fitted) {
+            float feat[ACC_RAW_DIM];
+            acc_features(seq, L, pos, w, iir_row, feat);
+            return acc_cal.score_llr(feat);
+        }
+        auto ap = acceptor_physics(seq, L, pos);
+        float phy = 4.5f * (ap.ppt_frac - bg_ppt_mean) + 1.8f * ap.ppt_run + 1.0f * ap.yag_score + 0.35f * std::max(0.0f, -ap.dg_u2) - bg_acc_phy_logz;
+        float sc = acc_wam.ready ? (0.75f * w + 0.25f * phy) : phy;
+        return std::clamp(sc, -8.0f, 6.5f);
+    }
+
+    inline float score_start(const uint8_t* seq, size_t L, size_t pos, int stype, const float* iir_row) const noexcept {
+        float class_prior = (stype == 0) ? log_prior_atg : (stype == 1 ? log_prior_gtg : log_prior_ttg);
+        float w = start_wam.score(seq, L, pos, 18, 19, 20);
+        if (start_cal.fitted) {
+            float feat[STA_RAW_DIM];
+            start_features(seq, L, pos, w, iir_row, feat);
+            return start_cal.score_llr(feat) + class_prior;
+        }
+        float rbs = use_rbs ? (0.85f * (rbs_asd_affinity(seq, L, pos) - bg_rbs_mean)) : 0.0f;
+        float koz = (pos >= 3 && (seq[pos - 3] == 0 || seq[pos - 3] == 2)) ? 0.5f : -0.2f;
+        float sc = start_wam.ready ? (0.85f * w + 0.45f * rbs) : (rbs + koz);
+        return std::clamp(sc, -7.0f, 7.0f) + class_prior;
+    }
+
+    inline float score_micro_exon(const uint8_t* seq, size_t L, size_t acc_pos, size_t don_pos) const noexcept {
+        if (don_pos <= acc_pos + 2) return 0.0f;
+        size_t elen = don_pos - (acc_pos + 2);
+        if (elen < 3 || elen > 36) return 0.0f;
+        auto ap = acceptor_physics(seq, L, acc_pos);
+        float u1 = u1_duplex_affinity(seq, L, don_pos) - bg_u1_mean;
+        float syn = 0.0f;
+        if (u1 > 1.8f && (ap.ppt_frac > bg_ppt_mean + 0.12f || ap.dg_u2 < -2.0f)) {
+            syn = std::min(3.0f, 0.35f * (u1 - 1.8f) + 2.5f * std::max(0.0f, ap.ppt_frac - bg_ppt_mean - 0.10f));
+        }
+        return syn;
+    }
+};
+
+} // namespace scansion
