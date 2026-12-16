@@ -66,6 +66,27 @@ int main() {
     }
 
     std::cout << "ExactErlangConcaveDeque max_err = " << max_err_e2 << "\n";
+    // 3. Test ExactErlangConcaveDeque (r=1 geometric running max!)
+    ExactErlangConcaveDeque dq1;
+    double lam1 = 0.0005;
+    dq1.reset(1, lam1);
+    dp = 0;
+    double max_err_e1 = 0.0;
+    for (uint32_t a : accs) {
+        while (dp < donors.size() && donors[dp].first + 25 <= a) {
+            dq1.push(donors[dp].first + 25, donors[dp].second, int(dp));
+            ++dp;
+        }
+        auto [qsc, qid] = dq1.query(a, 0.0);
+        double brute = NEG_INF;
+        for (size_t j = 0; j < dp; ++j) {
+            double dist = double(a) - double(donors[j].first + 25);
+            double v = donors[j].second - lam1 * dist;
+            if (v > brute) brute = v;
+        }
+        if (brute > NEG_INF * 0.5) max_err_e1 = std::max(max_err_e1, std::abs(qsc - brute));
+    }
+    std::cout << "ExactGeometricDeque(r=1) max_err = " << max_err_e1 << "\n";
     std::cout << "ExactPolymerConvexStack max_err = " << max_err_poly << "\n";
-    return (max_err_e2 < 1e-10 && max_err_poly < 1e-10) ? 0 : 1;
+    return (max_err_e2 < 1e-10 && max_err_e1 < 1e-10 && max_err_poly < 1e-10) ? 0 : 1;
 }

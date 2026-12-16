@@ -10,7 +10,7 @@
 namespace scansion {
 
 // ============================================================================
-// Unified Zero-Constant Bayes Evidence Channels (theta_RNA === theta_prot === 1)
+// Unified Bayes Evidence Channels (theta_RNA === theta_prot === 1)
 //   1. WEFT RNA-seq: splice junctions (donor, acceptor, count, strand) +
 //      per-base frame-blind coverage. Calibrated via empirical Gamma-Poisson/Log-count
 //      empirical log-Bayes factor (logarithmic saturation at high depth!).

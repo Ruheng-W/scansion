@@ -40,15 +40,19 @@ inline double logaddexp(double a, double b) noexcept {
 struct IntronModel {
     bool enabled = false;
     int l_min = 25;
-    std::array<int, 2> r_k = {2, 2};
-    std::array<double, 2> lam_k = {0.035, 0.003};
-    std::array<double, 2> w_k = {0.45, 0.25};
+    std::array<int, 2> r_k = {2, 1}; // Comp 0: Erlang-2 (compact); Comp 1: Geometric r=1 (broad vertebrate 1-20 kb!)
+    std::array<double, 2> lam_k = {0.035, 0.0005};
+    std::array<double, 2> w_k = {0.40, 0.30};
 
     double w_poly = 0.30;
-    double alpha = 1.5;
-    double gamma = 1e-5;
-    double l0 = 30.0;
+    double alpha = 1.35;
+    double gamma = 5e-6;
+    double l0 = 40.0;
     double log_Z_poly = 0.0;
+
+    // Smooth continuous Log-Normal internal-exon definition parameters (fitted in EM!)
+    double ex_mu = 4.90;    // log(134 bp), universal eukaryotic internal-exon mode
+    double ex_sigma = 0.65; // smooth log-length spread
 
     double log_intron_open = -2.8;
     double log_gene_init = -6.0;
@@ -69,6 +73,30 @@ struct IntronModel {
             x += step;
         }
         log_Z_poly = std::log(std::max(1e-12, z));
+    }
+
+    // Smooth continuous Log-Normal exon-definition log-potential for internal coding exons
+    // Peaks smoothly at exp(ex_mu) (~125-150 bp) and decays smoothly for ultra-short (<30 bp) & giant (>1 kb) spans.
+    inline double exon_def_log_prior(size_t elen) const noexcept {
+        double z = (std::log(double(std::max<size_t>(3, elen))) - ex_mu) / std::max(0.35, ex_sigma);
+        // Peak 0.0 at mode exp(ex_mu), decaying smoothly to floor -3.2 in tails
+        return std::clamp(-0.45 * z * z, -3.2, 0.0);
+    }
+
+    void fit_exon_lengths(const std::vector<int>& internal_ex_lens) {
+        if (internal_ex_lens.size() < 20) return;
+        double s1 = 0.0, s2 = 0.0;
+        int n = 0;
+        for (int len : internal_ex_lens) {
+            if (len < 12 || len > 5000) continue;
+            double lg = std::log(double(len));
+            s1 += lg; s2 += lg * lg; ++n;
+        }
+        if (n < 20) return;
+        double mu = s1 / double(n);
+        double var = std::max(0.16, s2 / double(n) - mu * mu);
+        ex_mu = std::clamp(mu, 4.4, 5.5);
+        ex_sigma = std::clamp(std::sqrt(var), 0.45, 0.95);
     }
 
     // Exact max-component log-density (matches exact tropical monotone hulls!)
@@ -111,41 +139,41 @@ struct IntronModel {
         int p25 = vals[vals.size() / 4];
         int p50 = vals[vals.size() / 2];
         int p90 = vals[(vals.size() * 9) / 10];
-        int p98 = vals[(vals.size() * 98) / 100];
 
-        // Smooth quantile initialization of all 3 components identically on every genome:
-        r_k = {2, 2};
+        // Unified 3-component initialization: Erlang-2 (short mode) + Geometric r=1 (broad exon-definition introns) + 3D Polymer tail
+        r_k = {2, 1};
         double m1 = std::max(12.0, double(std::max(p25, l_min + 12) - l_min) * 1.2);
-        double m2 = std::max(m1 * 3.0, double(std::max(p90, l_min + 60) - l_min) * 0.7);
+        double m2 = std::max(m1 * 4.0, double(std::max(p90, l_min + 200) - l_min) * 0.8);
         lam_k[0] = std::clamp(2.0 / m1, 1e-4, 0.20);
-        lam_k[1] = std::clamp(2.0 / m2, 1e-5, 0.04);
-        w_k = {0.55, 0.25};
+        lam_k[1] = std::clamp(1.0 / m2, 2e-5, 0.02);
+        w_k = {0.45, 0.35};
         w_poly = 0.20;
 
-        // Smooth Hill tail estimate for polymer exponent alpha
+        // Polymer-loop closure exponent bounded by 3D chromatin physics (alpha <= 1.55) so >10-200 kb introns are never crushed!
         double hill_sum = 0.0;
         int hill_n = 0;
-        double x0 = std::max(80.0, double(p50));
+        double x0 = std::max(100.0, double(p50));
         for (int v : vals) {
             if (v > x0) { hill_sum += std::log(double(v) / x0); ++hill_n; }
         }
         alpha = (hill_n >= 8 && hill_sum > 0.5)
-              ? std::clamp(1.0 + double(hill_n) / hill_sum, 1.15, 2.8)
-              : 1.5;
-        gamma = std::clamp(1.0 / std::max(25000.0, double(p98) * 3.0), 1e-6, 5e-4);
-        l0 = std::clamp(double(p25) * 0.5, 15.0, 200.0);
+              ? std::clamp(1.0 + double(hill_n) / hill_sum, 1.05, 1.55)
+              : 1.35;
+        int p98 = vals[(vals.size() * 98) / 100];
+        gamma = std::clamp(1.0 / std::max(150000.0, double(p98) * 4.0), 1e-6, 6.7e-6);
+        l0 = std::clamp(double(p25) * 0.5, 20.0, 250.0);
 
-        // 10-step 1D EM smoothly learns component weights (unused tails shrink naturally toward 0!)
+        // 10-step 1D EM smoothly learns component weights & rates across compact and long-intron genomes identically!
         for (int it = 0; it < 10; ++it) {
             update_norm();
-            double sw0 = 0.5, sw1 = 0.2, swp = 0.1;
+            double sw0 = 0.5, sw1 = 0.3, swp = 0.2;
             double sd0 = sw0 * m1, sd1 = sw1 * m2;
             for (const auto& [len, w] : lengths) {
                 if (len < l_min || w <= 0.01) continue;
                 double d = double(len - l_min);
                 double dd = std::max(0.5, d);
                 double l0v = std::log(w_k[0]) + 2.0 * std::log(lam_k[0]) + std::log(dd) - lam_k[0] * d;
-                double l1v = std::log(w_k[1]) + 2.0 * std::log(lam_k[1]) + std::log(dd) - lam_k[1] * d;
+                double l1v = std::log(w_k[1]) + std::log(lam_k[1]) - lam_k[1] * d; // r=1 exact geometric!
                 double lpv = std::log(w_poly) - alpha * std::log(d + l0) - gamma * d - log_Z_poly;
                 double m = std::max({l0v, l1v, lpv});
                 double p0 = std::exp(l0v - m), p1 = std::exp(l1v - m), pp = std::exp(lpv - m);
@@ -162,7 +190,7 @@ struct IntronModel {
             double norm = w_k[0] + w_k[1] + w_poly;
             w_k[0] /= norm; w_k[1] /= norm; w_poly /= norm;
             lam_k[0] = std::clamp(2.0 * sw0 / std::max(1.0, sd0), 1e-4, 0.25);
-            lam_k[1] = std::clamp(2.0 * sw1 / std::max(1.0, sd1), 1e-5, 0.05);
+            lam_k[1] = std::clamp(1.0 * sw1 / std::max(1.0, sd1), 1.5e-5, 0.025);
         }
         update_norm();
     }
@@ -292,12 +320,12 @@ inline std::vector<SparseEvent> extract_sparse_events(
 // Exact Curvature-Dual Monotone Hulls (Verified exact to < 1e-10 vs O(N^2) brute force!)
 // ============================================================================
 struct ExactErlangConcaveDeque {
-    double c_log = 1.0;
+    double c_log = 1.0; // 0.0 for r=1 (exact geometric running max); >= 1.0 for r>=2 (exact concave deque)
     double lam = 0.02;
     struct Entry { uint32_t d; double Vp; int id; };
     std::deque<Entry> dq;
 
-    void reset(int r, double l) { c_log = double(std::max(1, r - 1)); lam = l; dq.clear(); }
+    void reset(int r, double l) { c_log = double(std::max(0, r - 1)); lam = l; dq.clear(); }
 
     inline double overtake(const Entry& e1, const Entry& e2) const noexcept {
         double diff = (e1.Vp - e2.Vp) / c_log;
@@ -308,6 +336,7 @@ struct ExactErlangConcaveDeque {
     }
 
     inline double eval(const Entry& e, uint32_t a_eff) const noexcept {
+        if (c_log <= 0.0) return e.Vp - lam * double(a_eff);
         double dist = std::max(0.5, double(a_eff) - double(e.d));
         return e.Vp + c_log * std::log(dist) - lam * double(a_eff);
     }
@@ -316,6 +345,11 @@ struct ExactErlangConcaveDeque {
         Entry e{d_pos, V + lam * double(d_pos), id};
         if (dq.empty()) { dq.push_back(e); return; }
         if (e.Vp <= dq.back().Vp) return;
+        if (c_log <= 0.0) {
+            // Exact r=1 geometric: single running maximum in O(1)!
+            dq.front() = e;
+            return;
+        }
         while (dq.size() >= 2) {
             const auto& e1 = dq[dq.size() - 2];
             const auto& e2 = dq.back();
@@ -327,7 +361,9 @@ struct ExactErlangConcaveDeque {
 
     inline std::pair<double, int> query(uint32_t a_eff, double log_const) {
         if (dq.empty()) return {NEG_INF, -1};
-        while (dq.size() >= 2 && eval(dq[1], a_eff) >= eval(dq[0], a_eff)) dq.pop_front();
+        if (c_log > 0.0) {
+            while (dq.size() >= 2 && eval(dq[1], a_eff) >= eval(dq[0], a_eff)) dq.pop_front();
+        }
         return {eval(dq.front(), a_eff) + log_const, dq.front().id};
     }
 };
@@ -638,8 +674,9 @@ inline DecodeResult decode_strand_exact(
                     uint32_t ap = uint32_t(last_acc);
                     if (x > ap + 2) {
                         size_t elen = x - (ap + 2);
-                        if (elen < 30) micro_bonus = -3.0 + double(bnd.score_micro_exon(seq.data(), L, ap, x));
-                        else if (elen <= 36) micro_bonus = double(bnd.score_micro_exon(seq.data(), L, ap, x));
+                        // Smooth continuous Log-Normal internal exon-definition prior + short-exon synergy
+                        micro_bonus = im.exon_def_log_prior(elen);
+                        if (elen <= 36) micro_bonus += double(bnd.score_micro_exon(seq.data(), L, ap, x));
                     }
                 }
                 double d_sc = f_sc + double(e.bnd_score) + im.log_intron_open + micro_bonus;

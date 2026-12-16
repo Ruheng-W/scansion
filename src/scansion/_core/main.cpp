@@ -253,7 +253,7 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
                 if (k + 1 < scds.size() && scds[k + 1].s > c.e + 12 && scds[k + 1].s <= L) {
                     int next_rem = scds[k + 1].phase;
                     int don_phase = (3 - next_rem) % 3;
-                    float jbf = std::clamp(4.0f + 6.0f * p_id, 5.0f, 11.0f);
+                    float jbf = std::clamp(6.0f + 10.0f * p_id, 8.0f, 16.0f);
                     ev.prot_introns.push_back({c.e, scds[k + 1].s - 2, don_phase, jbf});
                 }
             }
@@ -343,7 +343,7 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
                 }
                 if (best_d >= 0) {
                     float pid = 0.5f * (h1.pid + h2.pid);
-                    float jbf = std::clamp(4.0f + 6.0f * pid, 5.0f, 11.0f);
+                    float jbf = std::clamp(6.0f + 10.0f * pid, 8.0f, 16.0f);
                     ev.prot_introns.push_back({uint32_t(best_d), uint32_t(best_a), best_ph, jbf});
                 }
             }

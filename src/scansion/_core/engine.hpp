@@ -157,8 +157,10 @@ inline std::pair<std::vector<SeedSegment>, size_t> extract_stage0_seeds(
                 for (size_t p = size_t(f); p + 3 <= L; p += 3) {
                     int c = codon_idx(seq.data(), p);
                     if (c < 0) {
-                        last_stop = p + 3;
-                        starts_in_orf.clear();
+                        if (codon_hits_gap(seq.data(), L, p)) {
+                            last_stop = p + 3;
+                            starts_in_orf.clear();
+                        }
                         continue;
                     }
                     // Record ATG (14) and GTG (46) candidate starts (supports high-GC GTG-rich bacteria!)
@@ -403,10 +405,12 @@ inline void fit_boundary_models_from_genes(
         std::vector<uint32_t> stops;
         std::vector<std::pair<uint32_t, uint8_t>> donors;
         std::vector<std::pair<uint32_t, uint8_t>> accs;
+        std::vector<std::pair<uint32_t, uint32_t>> gene_wins; // local isochore-matched negative windows
     };
     std::vector<PosSets> pos_plus(contigs.size()), pos_minus(contigs.size());
 
     double cnt_atg = 2.0, cnt_gtg = 0.2, cnt_ttg = 0.1;
+    double bg_atg = 1.0, bg_gtg = 1.0, bg_ttg = 1.0;
     double cnt_gt = 2.0, cnt_gc = 0.03, cnt_at = 0.005;
     double rbs_sig_sum = 0.0, rbs_sig_sq = 0.0, rbs_sig_n = 0.0;
 
@@ -427,6 +431,9 @@ inline void fit_boundary_models_from_genes(
                 sex.push_back({uint32_t(L - rit->second), uint32_t(L - rit->first)});
         }
 
+        uint32_t wlo = (sex.front().first > 1024) ? (sex.front().first - 1000) : 24;
+        uint32_t whi = uint32_t(std::min<size_t>(L > 24 ? L - 24 : 0, size_t(sex.back().second) + 1000));
+        if (whi > wlo + 50) ps.gene_wins.push_back({wlo, whi});
         if (!g.partial_5p && sex[0].first + 3 <= L) {
             uint32_t sp = sex[0].first;
             uint8_t b0 = seq[sp], b1 = seq[sp + 1], b2 = seq[sp + 2];
@@ -463,22 +470,49 @@ inline void fit_boundary_models_from_genes(
         }
     }
 
+    // Merge local gene windows per contig/strand for exact isochore-matched negative sampling!
+    size_t total_win_bp = 0;
+    for (size_t ci = 0; ci < contigs.size(); ++ci) {
+        for (int st = 0; st < 2; ++st) {
+            auto& gw = (st == 1 ? pos_minus[ci] : pos_plus[ci]).gene_wins;
+            if (gw.empty()) continue;
+            std::sort(gw.begin(), gw.end());
+            std::vector<std::pair<uint32_t, uint32_t>> merged;
+            for (auto [a, b] : gw) {
+                if (!merged.empty() && a <= merged.back().second) merged.back().second = std::max(merged.back().second, b);
+                else merged.push_back({a, b});
+            }
+            gw = std::move(merged);
+            for (auto [a, b] : gw) total_win_bp += (b - a);
+        }
+    }
+
     size_t total_bp = 0;
     for (const auto& c : contigs) total_bp += c.seq.size();
-    size_t step = std::max<size_t>(1, (total_bp * 2) / 60000);
+    size_t step_glob = std::max<size_t>(1, (total_bp * 2) / 20000);
+    size_t step_loc  = std::max<size_t>(1, total_win_bp / 45000);
     for (size_t ci = 0; ci < contigs.size(); ++ci) {
         for (int st = 0; st < 2; ++st) {
             const auto& seq = (st == 1) ? rc_seqs[ci] : contigs[ci].seq;
+            const auto& gw  = (st == 1 ? pos_minus[ci] : pos_plus[ci]).gene_wins;
             const size_t L = seq.size();
-            for (size_t i = 24; i + 24 < L; i += step) {
+            auto add_bg_at = [&](size_t i) {
                 uint8_t b0 = seq[i], b1 = seq[i + 1], b2 = seq[i + 2];
-                if (b0 == 0 && b1 == 3 && b2 == 2) bnd.start_wam.add(seq.data(), L, i, 1.0, false);
+                if (b1 == 3 && b2 == 2) {
+                    if (b0 == 0) { bnd.start_wam.add(seq.data(), L, i, 1.0, false); bg_atg += 1.0; }
+                    else if (b0 == 2) bg_gtg += 1.0;
+                    else if (b0 == 3) bg_ttg += 1.0;
+                }
                 if (b0 == 3 && is_stop_codon(b0, b1, b2)) bnd.stop_wam.add(seq.data(), L, i, 1.0, false);
                 if (enable_splicing) {
                     if (b0 == 2 && b1 == 3) bnd.donor_wam.add(seq.data(), L, i, 1.0, false);
                     if (b0 == 0 && b1 == 2) bnd.acc_wam.add(seq.data(), L, i, 1.0, false);
                 }
+            };
+            for (auto [a, b] : gw) {
+                for (size_t i = a; i + 24 < std::min<size_t>(b, L); i += step_loc) add_bg_at(i);
             }
+            for (size_t i = 24; i + 24 < L; i += step_glob) add_bg_at(i);
         }
     }
     bnd.donor_wam.finalize();
@@ -494,10 +528,15 @@ inline void fit_boundary_models_from_genes(
     // In intronless mode, ALWAYS allow empirically-weighted GTG/TTG starts (handles both SD and non-SD/high-GC prokaryotes!)
     bnd.allow_alt_starts = (!enable_splicing);
 
+    // Exact Bayesian start-codon log-odds: log(P(c | start) / P_0(c | background)), normalized to ATG!
     double tot_s = cnt_atg + cnt_gtg + cnt_ttg;
+    double bg_s = bg_atg + bg_gtg + bg_ttg;
+    double llr_atg = std::log((cnt_atg / tot_s) / std::max(1e-4, bg_atg / bg_s));
+    double llr_gtg = std::log(std::max(1e-4, cnt_gtg / tot_s) / std::max(1e-4, bg_gtg / bg_s));
+    double llr_ttg = std::log(std::max(1e-4, cnt_ttg / tot_s) / std::max(1e-4, bg_ttg / bg_s));
     bnd.log_prior_atg = float(std::log(cnt_atg / tot_s));
-    bnd.log_prior_gtg = float(std::clamp(std::log(std::max(1e-4, cnt_gtg / tot_s)), -4.5, -0.5));
-    bnd.log_prior_ttg = float(std::clamp(std::log(std::max(1e-4, cnt_ttg / tot_s)), -5.0, -1.0));
+    bnd.log_prior_gtg = float(std::clamp(bnd.log_prior_atg + (llr_gtg - llr_atg), -5.0, -0.5));
+    bnd.log_prior_ttg = float(std::clamp(bnd.log_prior_atg + (llr_ttg - llr_atg), -5.5, -1.0));
 
     double tot_d = cnt_gt + cnt_gc + cnt_at;
     bnd.log_prior_gt = float(std::log(cnt_gt / tot_d));
@@ -534,14 +573,18 @@ inline void fit_boundary_models_from_genes(
                     if (p + buf < mid) wam_f[0].add(seq.data(), L, p, 1.0, true);
                     else if (p > mid + buf) wam_f[1].add(seq.data(), L, p, 1.0, true);
                 }
-                for (size_t i = 24; i + 24 < L; i += step) {
+                auto add_oof_bg = [&](size_t i) {
                     uint8_t b0 = seq[i], b1 = seq[i + 1], b2 = seq[i + 2];
                     bool match = (mode == 0) ? (b0 == 2 && b1 == 3)
                                : (mode == 1 ? (b0 == 0 && b1 == 2) : (b0 == 0 && b1 == 3 && b2 == 2));
-                    if (!match) continue;
+                    if (!match) return;
                     if (i + buf < mid) wam_f[0].add(seq.data(), L, i, 1.0, false);
                     else if (i > mid + buf) wam_f[1].add(seq.data(), L, i, 1.0, false);
+                };
+                for (auto [a, b] : ps.gene_wins) {
+                    for (size_t i = a; i + 24 < std::min<size_t>(b, L); i += step_loc) add_oof_bg(i);
                 }
+                for (size_t i = 24; i + 24 < L; i += step_glob) add_oof_bg(i);
             }
         }
         wam_f[0].finalize();
@@ -549,7 +592,8 @@ inline void fit_boundary_models_from_genes(
         if (tot_pos < 40 || !wam_f[0].ready || !wam_f[1].ready) return;
 
         size_t pos_stride = std::max<size_t>(1, tot_pos / MAX_POS);
-        size_t neg_step = std::max<size_t>(12, (total_bp * 2) / (MAX_NEG * 12 + 1));
+        size_t neg_step_glob = std::max<size_t>(12, (total_bp * 2) / (MAX_NEG * 4 + 1));
+        size_t neg_step_loc  = std::max<size_t>(3, total_win_bp / (MAX_NEG * 10 + 1));
 
         for (size_t ci = 0; ci < contigs.size(); ++ci) {
             const size_t L = contigs[ci].seq.size();
@@ -573,13 +617,21 @@ inline void fit_boundary_models_from_genes(
                         if (p + buf < mid || p > mid + buf) samps.push_back({p, 1});
                     }
                 }
-                for (size_t i = 24; i + 24 < L; i += neg_step) {
-                    if (i + buf >= mid && i <= mid + buf) continue;
+                auto try_add_neg = [&](size_t i) {
+                    if (i + buf >= mid && i <= mid + buf) return;
                     uint8_t b0 = seq[i], b1 = seq[i + 1], b2 = seq[i + 2];
                     bool match = (mode == 0) ? (b0 == 2 && b1 == 3)
                                : (mode == 1 ? (b0 == 0 && b1 == 2) : (b0 == 0 && b1 == 3 && b2 == 2));
-                    if (match && pos_set.count(uint32_t(i)) == 0) samps.push_back({uint32_t(i), 0});
+                    if (match && pos_set.count(uint32_t(i)) == 0) {
+                        pos_set[uint32_t(i)] = 2; // prevent duplicate sampling
+                        samps.push_back({uint32_t(i), 0});
+                    }
+                };
+                // Matched-isochore local negatives inside gene windows (~75%) + global background (~25%)!
+                for (auto [a, b] : ps.gene_wins) {
+                    for (size_t i = a; i + 24 < std::min<size_t>(b, L); i += neg_step_loc) try_add_neg(i);
                 }
+                for (size_t i = 24; i + 24 < L; i += neg_step_glob) try_add_neg(i);
                 if (samps.empty()) continue;
                 std::sort(samps.begin(), samps.end(), [](const Sample& a, const Sample& b) { return a.pos < b.pos; });
 
@@ -791,6 +843,112 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             oof_coding_gain += sc;
         }
     }
+    // Subtract Stage-0 Z_3 selection bias measured on a stratified 12 Mb dinucleotide-shuffled control
+    // spread evenly across all non-gap ACGT blocks (skips leading N-gaps and samples across all contigs), scaled by shuffled ACGT!
+    double oof_null_gain = 0.0;
+    if (seeds.size() >= 2 && oof_coding_gain > 0.0) {
+        constexpr size_t NULL_OOF_CAP = 12000000;
+        constexpr size_t BLK_SZ = 500000;
+        struct OofBlk { size_t ci, off, len, acgt; };
+        std::vector<OofBlk> avail_blks;
+        for (size_t ci = 0; ci < NC; ++ci) {
+            const auto& sq = contigs[ci].seq;
+            const size_t L = sq.size();
+            for (size_t off = 0; off < L; off += BLK_SZ) {
+                size_t len = std::min(BLK_SZ, L - off);
+                if (len < 500) continue;
+                size_t acgt = 0;
+                for (size_t p = off; p < off + len; ++p) if (sq[p] < 4) ++acgt;
+                if (acgt >= 500) avail_blks.push_back({ci, off, len, acgt});
+            }
+        }
+        std::vector<OofBlk> pick_blks;
+        size_t n_acgt_tot = 0;
+        if (!avail_blks.empty()) {
+            size_t tot_avail_acgt = 0;
+            for (const auto& b : avail_blks) tot_avail_acgt += b.acgt;
+            if (tot_avail_acgt <= NULL_OOF_CAP) {
+                pick_blks = avail_blks;
+                n_acgt_tot = tot_avail_acgt;
+            } else {
+                size_t n_pick = std::max<size_t>(1, std::min(avail_blks.size(), NULL_OOF_CAP / BLK_SZ));
+                for (size_t k = 0; k < n_pick; ++k) {
+                    size_t idx = (k * avail_blks.size()) / n_pick;
+                    pick_blks.push_back(avail_blks[idx]);
+                    n_acgt_tot += avail_blks[idx].acgt;
+                }
+            }
+        }
+        for (uint64_t rep = 0; rep < 3; ++rep) {
+        std::vector<ContigInput> n_contigs;
+        size_t n_bp = 0;
+        for (size_t bi = 0; bi < pick_blks.size(); ++bi) {
+            const auto& b = pick_blks[bi];
+            std::vector<uint8_t> sl(contigs[b.ci].seq.begin() + b.off, contigs[b.ci].seq.begin() + b.off + b.len);
+            n_contigs.push_back({contigs[b.ci].name, euler_dinuc_shuffle(sl, 777777ULL + rep * 104729ULL + bi * 997ULL, 2000), {}, {}});
+            n_bp += b.len;
+        }
+        if (!n_contigs.empty() && n_acgt_tot > 0) {
+            size_t NNC = n_contigs.size();
+            std::vector<std::vector<uint8_t>> n_rc(NNC), n_drep_p(NNC), n_drep_m(NNC);
+            std::vector<LocalGCField> n_gp(NNC), n_gm(NNC);
+            for (size_t i = 0; i < NNC; ++i) {
+                n_rc[i] = revcomp_seq(n_contigs[i].seq);
+                n_gp[i] = compute_local_gc_smooth(n_contigs[i].seq);
+                n_gp[i].n_bins = n_gc_bins;
+                n_gp[i].gc_bin.assign(n_contigs[i].seq.size(), 0);
+                if (n_gc_bins > 1 && gc_plus[0].bin_edges.size() == size_t(n_gc_bins + 1)) {
+                    const auto& ed = gc_plus[0].bin_edges;
+                    for (size_t p = 0; p < n_contigs[i].seq.size(); ++p) {
+                        int b = 0; while (b + 1 < n_gc_bins && n_gp[i].gc_smooth[p] >= ed[b + 1]) ++b;
+                        n_gp[i].gc_bin[p] = static_cast<uint8_t>(b);
+                    }
+                }
+                n_gm[i].n_bins = n_gc_bins;
+                n_gm[i].gc_bin = n_gp[i].gc_bin;
+                std::reverse(n_gm[i].gc_bin.begin(), n_gm[i].gc_bin.end());
+                n_drep_p[i].assign(n_contigs[i].seq.size(), 0);
+                n_drep_m[i].assign(n_contigs[i].seq.size(), 0);
+            }
+            auto [n_seeds, _nex] = extract_stage0_seeds(n_contigs, n_rc, n_gp, n_gm, bg, n_drep_p, n_drep_m, bnd, n_bp);
+            if (n_seeds.size() >= 2) {
+                CodingModel ncm[2];
+                ncm[0].reset(n_gc_bins); ncm[1].reset(n_gc_bins);
+                for (size_t r = 0; r < n_seeds.size(); ++r) {
+                    const auto& sd = n_seeds[r];
+                    const auto& sq = sd.is_minus ? n_rc[sd.contig_idx] : n_contigs[sd.contig_idx].seq;
+                    const auto& gc = sd.is_minus ? n_gm[sd.contig_idx] : n_gp[sd.contig_idx];
+                    ncm[r & 1].add_coding_segment(sq.data(), gc.gc_bin.data(), sd.start, sd.end, sd.weight);
+                }
+                ncm[0].finalize(bg); ncm[1].finalize(bg);
+                double raw_null = 0.0;
+                for (size_t r = 0; r < n_seeds.size(); ++r) {
+                    const auto& sd = n_seeds[r];
+                    int opp = 1 - int(r & 1);
+                    if (!ncm[opp].trained) continue;
+                    const auto& sq = sd.is_minus ? n_rc[sd.contig_idx] : n_contigs[sd.contig_idx].seq;
+                    const auto& gc = sd.is_minus ? n_gm[sd.contig_idx] : n_gp[sd.contig_idx];
+                    double sc = 0.0; int prev_c = -1;
+                    for (size_t p = sd.start; p + 3 <= sd.end; p += 3) {
+                        int c = codon_idx(sq.data(), p);
+                        if (c < 0 || is_stop_idx(c)) { prev_c = -1; continue; }
+                        int g = std::min<int>(gc.gc_bin[p], n_gc_bins - 1);
+                        int pb = (p > 0 && sq[p - 1] < 4) ? int(sq[p - 1]) : (c & 3);
+                        int pc = (prev_c >= 0) ? prev_c : c;
+                        sc += double(ncm[opp].neg_log_surv[g][pb]) + double(ncm[opp].log_p_cds[g][pc * 64 + c]) - double(ncm[opp].log_p0_sense[g][pb][c]);
+                        prev_c = c;
+                    }
+                    raw_null += sc;
+                }
+                if (raw_null > 0.0) {
+                    double scaled = raw_null * std::max(1.0, double(total_acgt) / double(n_acgt_tot));
+                    if (scaled > oof_null_gain) oof_null_gain = scaled;
+                }
+            }
+        }
+        }
+    }
+    oof_coding_gain -= 1.5 * oof_null_gain;
     const double global_kraft_bound = 2.0 * (std::log(std::max(1000.0, 2.0 * double(total_acgt))) + std::log(1.0 / std::max(1e-6, cfg.fwer_alpha)));
     if (oof_coding_gain < global_kraft_bound && !any_rna && !any_prot) {
         diag.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -837,7 +995,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     bnd.donor_wam.finalize();
     bnd.acc_wam.finalize();
 
-    // Parallel tiled decoder helper (4 Mb tiles + 300 kb overlap, skipping pure-N tiles; exact partial_5p / partial_3p!)
+    // Parallel tiled decoder helper (4 Mb tiles + 400 kb overlap, skipping pure-N tiles; exact partial_5p / partial_3p!)
     struct DecodeTask {
         size_t ci;
         bool is_minus;
@@ -947,7 +1105,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     auto build_all_tasks = [&]() {
         std::vector<DecodeTask> tasks;
         constexpr size_t CHUNK = 4000000;
-        constexpr size_t OV = 300000;
+        constexpr size_t OV = 400000;
         for (size_t ci = 0; ci < NC; ++ci) {
             size_t L = contigs[ci].seq.size();
             for (int st = 0; st < 2; ++st) {
@@ -1038,13 +1196,13 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     IntronModel im_spliced = im;
     im_spliced.enabled = true;
     im_spliced.l_min = 25;
-    im_spliced.r_k = {2, 2};
-    im_spliced.lam_k = {0.035, 0.003};
-    im_spliced.w_k = {0.45, 0.25};
+    im_spliced.r_k = {2, 1};
+    im_spliced.lam_k = {0.035, 0.0005};
+    im_spliced.w_k = {0.40, 0.30};
     im_spliced.w_poly = 0.30;
-    im_spliced.alpha = 1.45;
-    im_spliced.gamma = 1e-5;
-    im_spliced.l0 = 35.0;
+    im_spliced.alpha = 1.35;
+    im_spliced.gamma = 5e-6;
+    im_spliced.l0 = 40.0;
     im_spliced.log_intron_open = -2.8;
     im_spliced.update_norm();
 
@@ -1200,12 +1358,16 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 }
             }
             if (!mslices.empty() && m_dec_bp > 0 && !clean_it.empty()) {
-                std::vector<std::vector<double>> per_md(mslices.size());
+                // Decode BOTH strands of stratified decoy slices (2x lower variance + strand symmetry!)
+                std::vector<std::vector<double>> per_md(mslices.size() * 2);
                 #pragma omp parallel for schedule(dynamic, 1)
-                for (size_t si = 0; si < mslices.size(); ++si) {
+                for (size_t ti = 0; ti < mslices.size() * 2; ++ti) {
+                    size_t si = ti / 2;
+                    bool is_m = (ti % 2 == 1);
                     const auto& ms = mslices[si];
                     std::vector<uint8_t> sl(contigs[ms.ci].seq.begin() + ms.off, contigs[ms.ci].seq.begin() + ms.off + ms.len);
-                    auto dseq = euler_dinuc_shuffle(sl, 99991ULL + si * 131ULL + it * 17ULL, 2000);
+                    auto shuf = euler_dinuc_shuffle(sl, 99991ULL + si * 131ULL + it * 17ULL, 2000);
+                    auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
                     auto dgc = compute_local_gc_smooth(dseq);
                     dgc.n_bins = n_gc_bins;
                     if (n_gc_bins > 1 && gc_plus[0].bin_edges.size() == size_t(n_gc_bins + 1)) {
@@ -1219,8 +1381,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     StrandEvidence eev;
                     auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtan, nullptr, nullptr);
                     auto dev = extract_sparse_events(dseq, bnd, eev, im.enabled, bnd.allow_alt_starts, use_iir_now);
-                    auto dr = decode_strand_exact("mdec", '+', dseq, dpref, bnd, im, eev, dev, operon_ov, cfg.allow_partial, cfg.allow_partial);
-                    for (const auto& dg : dr.genes) per_md[si].push_back(dg.score_nats);
+                    auto dr = decode_strand_exact("mdec", is_m ? '-' : '+', dseq, dpref, bnd, im, eev, dev, operon_ov, cfg.allow_partial, cfg.allow_partial);
+                    for (const auto& dg : dr.genes) per_md[ti].push_back(dg.score_nats);
                 }
                 std::vector<double> m_dec_sc;
                 for (const auto& v : per_md) m_dec_sc.insert(m_dec_sc.end(), v.begin(), v.end());
@@ -1230,15 +1392,17 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     rsc.reserve(clean_it.size());
                     for (const auto& g : clean_it) rsc.push_back(g.score_nats);
                     std::sort(rsc.begin(), rsc.end(), std::greater<double>());
-                    double mscale = (2.0 * double(total_acgt)) / double(m_dec_bp);
+                    double mscale = std::max(1.0, double(total_acgt) / double(m_dec_bp));
                     size_t dp = 0;
-                    double cand_tau = m_dec_sc[0] + 1.0;
+                    double cand_tau = 8.0;
+                    double best_fdp = 1e9;
                     for (size_t r = 0; r < rsc.size(); ++r) {
                         while (dp < m_dec_sc.size() && m_dec_sc[dp] >= rsc[r]) ++dp;
-                        double fdp = (mscale * double(dp)) / double(r + 1);
-                        if (fdp <= 0.05 && r >= 15) cand_tau = rsc[r];
+                        double fdp = (mscale * (1.0 + double(dp))) / double(r + 1);
+                        if (r >= 15 && fdp <= 0.05) { cand_tau = rsc[r]; best_fdp = 0.0; }
+                        else if (best_fdp > 0.05 && r >= 15 && fdp < best_fdp) { best_fdp = fdp; cand_tau = rsc[r]; }
                     }
-                    mstep_tau = std::max(6.0, cand_tau);
+                    mstep_tau = std::max(8.0, cand_tau);
                 }
             }
         }
@@ -1246,6 +1410,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         std::vector<PredictedGene> train_genes;
         train_genes.reserve(clean_it.size());
         std::vector<std::pair<int, double>> intron_lens = evid_intron_lens;
+        std::vector<int> internal_ex_lens;
         size_t n_introns = 0;
         for (const auto& g : clean_it) {
             if (g.score_nats < mstep_tau) continue;
@@ -1258,6 +1423,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             for (size_t e = 0; e + 1 < g.exons.size(); ++e) {
                 int il = int(g.exons[e + 1].first) - int(g.exons[e].second);
                 if (il >= 20) { intron_lens.push_back({il, 1.0}); ++n_introns; }
+                if (e > 0) {
+                    int el = int(g.exons[e].second) - int(g.exons[e].first);
+                    if (el >= 12) internal_ex_lens.push_back(el);
+                }
             }
         }
         cur_genes = std::move(clean_it);
@@ -1325,6 +1494,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         double eff_nc = std::max(0.08 * double(total_acgt), double(nc_bp_mstep));
         double emp_gene_rate = std::clamp(double(train_genes.size()) / std::max(1.0, 2.0 * eff_nc), 1e-6, 0.02);
         im.log_gene_init = std::clamp(std::log(emp_gene_rate) + 4.1589, -9.0, -1.2);
+        if (splicing_on && internal_ex_lens.size() >= 20) im.fit_exon_lengths(internal_ex_lens);
         if (splicing_on && intron_lens.size() >= 10) {
             im.fit_from_lengths(intron_lens);
             double avg_introns_per_gene = double(n_introns) / std::max<double>(1.0, double(train_genes.size()));

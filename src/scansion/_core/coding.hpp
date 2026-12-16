@@ -420,6 +420,7 @@ struct CodingModel {
                 size_t p = 3 * k + f;
                 int c = codon_idx(seq.data(), p);
                 if (c < 0) {
+                    if (codon_hits_gap(seq.data(), L, p)) ++st_cnt;
                     prev_c = -1;
                     out.pref[f][k + 1] = acc;
                     out.stops[f][k + 1] = st_cnt;

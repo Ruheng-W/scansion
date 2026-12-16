@@ -75,8 +75,6 @@ inline float u1_duplex_affinity(const uint8_t* seq, size_t L, size_t donor_pos) 
             float base_e = (p < 4) ? 0.65f : 0.30f;
             float stack_e = (prev < 6) ? (-0.35f * TURNER_STACK[prev][p]) : 0.0f;
             aff += base_e + stack_e;
-        } else if (i == 5 && b == 2) {
-            aff += 0.45f;
         }
         prev = p;
     }
@@ -119,7 +117,7 @@ inline AcceptorPhysics acceptor_physics(const uint8_t* seq, size_t L, size_t acc
     uint8_t bm1 = seq[acc_pos - 1];
     out.yag_score = (bm1 == 1) ? 1.0f : ((bm1 == 3) ? 0.65f : ((bm1 == 2) ? -1.2f : -0.3f));
 
-    static constexpr uint8_t U2_BP_3TO5[6] = {0, 2, 3, 2, 0, 3};
+    static constexpr uint8_t U2_BP_3TO5[6] = {0, 3, 2, 0, 3, 2}; // canonical U2 snRNA 3'-AUGAUG-5' (pairs with TACTAAC/CTAAC/YURAY)
     size_t bp_lo = (acc_pos >= 46) ? (acc_pos - 46) : 0;
     size_t bp_hi = (acc_pos >= 16) ? (acc_pos - 16) : 0;
     float best_u2 = 4.09f;

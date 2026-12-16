@@ -216,4 +216,20 @@ inline std::vector<uint8_t> euler_dinuc_shuffle(const std::vector<uint8_t>& seq,
     return out;
 }
 
+
+// True iff any base of codon [pos, pos+3) lies inside a contiguous run of >= 4 non-ACGT bases (real scaffold gap).
+// Isolated 1-3 bp IUPAC ambiguity codes (R/Y/S/W/K/M/N) are treated as missing information (0.0 LLR), not stop codons.
+inline bool codon_hits_gap(const uint8_t* seq, size_t L, size_t pos) noexcept {
+    if (pos + 3 > L) return true;
+    for (size_t k = 0; k < 3; ++k) {
+        size_t i = pos + k;
+        if (seq[i] < 4) continue;
+        size_t lo = i, hi = i + 1;
+        while (lo > 0 && seq[lo - 1] >= 4 && (i - lo) < 4) --lo;
+        while (hi < L && seq[hi] >= 4 && (hi - lo) < 4) ++hi;
+        if (hi - lo >= 4) return true;
+    }
+    return false;
+}
+
 } // namespace scansion

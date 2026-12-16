@@ -165,3 +165,52 @@ def test_prokaryote_with_stray_junction_stays_intronless(tmp_path: Path):
     res = scansion.annotate(fa, tmp_path / "out.gff3", rna=j1, threads=4)
     assert res.diagnostics.splicing_enabled is False
     assert len(res.genes) >= 50
+
+
+def test_canonical_u2_branchpoint_duplex_energy():
+    """Canonical U2 snRNA 3'-AUGAUG-5' must strongly pair with consensus TACTAAC branchpoint."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    import shutil, tempfile
+    cxx = shutil.which("x86_64-conda-linux-gnu-g++") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        pytest.skip("No C++ compiler in PATH")
+    cpp = r"""
+#include "physics.hpp"
+#include <iostream>
+using namespace scansion;
+int main() {
+    // 50-bp intronic region containing canonical TACTAAC at -30 before AG acceptor
+    std::string good = "AAAAAAAAAAAAAAAAAAAA" "TACTAAC" "TTTTTTTTTTTTTTTTTTTCAG" "G";
+    std::string bad  = "AAAAAAAAAAAAAAAAAAAA" "GGGGAGG" "TTTTTTTTTTTTTTTTTTTCAG" "G";
+    auto eg = encode_seq(good);
+    auto eb = encode_seq(bad);
+    size_t acc = good.size() - 3; // points to AG
+    auto ag = acceptor_physics(eg.data(), eg.size(), acc);
+    auto ab = acceptor_physics(eb.data(), eb.size(), acc);
+    std::cout << "TACTAAC dg_u2=" << ag.dg_u2 << " mismatch dg_u2=" << ab.dg_u2 << "\n";
+    return (ag.dg_u2 < -3.0f && ag.dg_u2 < ab.dg_u2 - 3.0f) ? 0 : 1;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "tu2.cpp"
+        binp = Path(td) / "tu2"
+        src.write_text(cpp)
+        subprocess.run([cxx, "-O3", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(binp)], check=True)
+        res = subprocess.run([str(binp)], capture_output=True, text=True, check=True)
+        assert "TACTAAC dg_u2=" in res.stdout
+
+
+def test_scattered_iupac_bases_no_zero_gene_collapse():
+    """Scattered 1% IUPAC ambiguity codes must not inject fake stop codons or collapse calls to 0."""
+    rng = np.random.default_rng(404)
+    codons = ["GCT", "GAA", "CTG", "AAA", "GGT", "ATC", "CCG", "CGT", "TTC", "GAC"]
+    parts = ["ATATAT" * 60]
+    for _ in range(45):
+        parts.append("AGGAGGAATTATA" + "ATG" + "".join(rng.choice(codons, size=240)) + "TAA" + "ATATAT" * 40)
+    seq = list("".join(parts))
+    idx = rng.choice(len(seq), size=len(seq) // 100, replace=False)
+    for i in idx:
+        seq[i] = str(rng.choice(list("RYSWKMBDHV")))
+    res = scansion.predict_genes({"c1": "".join(seq)}, threads=4)
+    assert len(res.genes) >= 35
+
