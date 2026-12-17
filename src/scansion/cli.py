@@ -28,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--proteins", type=Path, default=None, help="Optional protein hits (PARALLAX BLAST6 TSV or spliced GFF3).")
     p.add_argument("--fdr", type=float, default=0.05, help="Shuffled-decoy target-decoy score cutoff level (default: 0.05).")
     p.add_argument("-t", "--threads", type=int, default=0, help="OpenMP threads (default: all available cores).")
+    p.add_argument("--gcode", default="auto", help="Genetic code table: auto (default), 1, 4, 6, or 11.")
     p.add_argument("--no-partial", action="store_true", help="Disable open partial-ORF calls at contig boundaries.")
     p.add_argument("--diag-json", type=Path, default=None, help="Optional path to write diagnostic summary JSON.")
     return parser
@@ -47,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
             fdr=args.fdr,
             threads=args.threads,
             allow_partial=not args.no_partial,
+            genetic_code=args.gcode,
         )
         d = res.diagnostics
         if args.diag_json is not None:

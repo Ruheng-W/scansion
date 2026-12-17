@@ -293,6 +293,7 @@ struct LogisticCalibrator {
 //   are NEVER fed into LogisticCalibrator (they enter strictly as exact Bayes
 //   empirical log-priors outside the logistic context scorer!).
 // ============================================================================
+
 struct BoundarySuite {
     WAM donor_wam;    // [-3..+6] (len 9, offset 3), skip 3,4 (GT/GC/AT)
     WAM acc_wam;      // [-20..+3] (len 23, offset 20), skip 20,21 (AG/AC)

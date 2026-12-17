@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gzip
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
@@ -36,7 +37,8 @@ def read_fasta(path: str | Path) -> Dict[str, str]:
     seqs: Dict[str, str] = {}
     cur: str | None = None
     buf: List[str] = []
-    with open(path, "r", encoding="utf-8") as fh:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith(">"):
                 if cur is not None:
@@ -50,12 +52,17 @@ def read_fasta(path: str | Path) -> Dict[str, str]:
     return seqs
 
 
-def translate_cds(dna: str) -> str:
+def translate_cds(dna: str, genetic_code: int = 1) -> str:
     dna = dna.upper()
     aa: List[str] = []
     for i in range(0, len(dna) - 2, 3):
         c = dna[i : i + 3]
-        aa.append(GENETIC_CODE.get(c, "X"))
+        if genetic_code == 4 and c == "TGA":
+            aa.append("W")
+        elif genetic_code == 6 and c in ("TAA", "TAG"):
+            aa.append("Q")
+        else:
+            aa.append(GENETIC_CODE.get(c, "X"))
     if aa and aa[-1] == "*":
         aa.pop()
     return "".join(aa)
@@ -65,6 +72,7 @@ def write_proteins_fasta(
     genes: Sequence["GenePrediction"],
     genome_fasta: str | Path,
     out_faa: str | Path,
+    genetic_code: int = 1,
 ) -> int:
     seqs = read_fasta(genome_fasta)
     written = 0
@@ -76,7 +84,7 @@ def write_proteins_fasta(
             spliced = "".join(seq[s - 1 : e] for s, e in g.exons)
             if g.strand == "-":
                 spliced = revcomp(spliced)
-            pep = translate_cds(spliced)
+            pep = translate_cds(spliced, genetic_code=genetic_code)
             if pep:
                 fh.write(f">{g.gene_id} {g.chrom}:{g.start}-{g.end}({g.strand}) score={g.score:.2f}\n")
                 for i in range(0, len(pep), 80):

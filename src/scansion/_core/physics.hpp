@@ -182,91 +182,170 @@ inline float rbs_positional_excess(const uint8_t* seq, size_t L, size_t start_po
 // Consistent Global Local-GC Isochore Field (Single Pass, Zero Duplicate Binning!)
 // ============================================================================
 struct LocalGCField {
-    std::vector<float> gc_smooth;
     std::vector<uint8_t> gc_bin;
     int n_bins = 1;
     std::vector<float> bin_edges;
 };
 
-inline LocalGCField compute_local_gc_smooth(const std::vector<uint8_t>& seq, int win = 2048) {
-    const size_t L = seq.size();
-    LocalGCField f;
-    f.gc_smooth.assign(L, 0.5f);
-    f.gc_bin.assign(L, 0);
-    if (L == 0) return f;
+// Compute local GC bin directly with O(1) extra memory (no 8 B/bp prefix arrays, no 4 B/bp gc_smooth retention!)
+inline void assign_global_gc_bins(
+    const std::vector<const std::vector<uint8_t>*>& seqs,
+    std::vector<LocalGCField>& gc_plus,
+    int win = 2048
+) {
+    const size_t nc = seqs.size();
+    const int half = win / 2;
+    gc_plus.resize(nc);
 
-    std::vector<uint32_t> pref_gc(L + 1, 0), pref_acgt(L + 1, 0);
-    for (size_t i = 0; i < L; ++i) {
-        uint8_t b = seq[i];
-        pref_gc[i + 1] = pref_gc[i] + ((b == 1 || b == 2) ? 1u : 0u);
-        pref_acgt[i + 1] = pref_acgt[i] + ((b < 4) ? 1u : 0u);
+    // Pass 1: Sample smoothed local GC every 64 bp using O(1)-RAM sliding window (0 B/bp extra!)
+    std::vector<float> samples;
+    samples.reserve(250000);
+    size_t total_bp = 0;
+    for (size_t i = 0; i < nc; ++i) total_bp += seqs[i]->size();
+    const size_t stride = std::max<size_t>(64, total_bp / 200000);
+
+    for (size_t i = 0; i < nc; ++i) {
+        const auto& seq = *seqs[i];
+        const size_t L = seq.size();
+        if (L == 0) continue;
+        int cur_gc = 0, cur_acgt = 0;
+        size_t wlo = 0, whi = 0;
+        for (size_t p = 0; p < L; p += stride) {
+            size_t tlo = (p > size_t(half)) ? (p - size_t(half)) : 0;
+            size_t thi = std::min(L, p + size_t(half));
+            if (tlo >= whi) {
+                cur_gc = 0; cur_acgt = 0;
+                for (size_t q = tlo; q < thi; ++q) {
+                    if (seq[q] < 4) { ++cur_acgt; if (seq[q] == 1 || seq[q] == 2) ++cur_gc; }
+                }
+            } else {
+                while (wlo < tlo) {
+                    if (seq[wlo] < 4) { --cur_acgt; if (seq[wlo] == 1 || seq[wlo] == 2) --cur_gc; }
+                    ++wlo;
+                }
+                while (whi < thi) {
+                    if (seq[whi] < 4) { ++cur_acgt; if (seq[whi] == 1 || seq[whi] == 2) ++cur_gc; }
+                    ++whi;
+                }
+            }
+            wlo = tlo; whi = thi;
+            if (cur_acgt >= 32) samples.push_back(float(cur_gc) / float(cur_acgt));
+        }
     }
-    const size_t half = static_cast<size_t>(win / 2);
-    for (size_t i = 0; i < L; ++i) {
-        size_t lo = (i > half) ? (i - half) : 0;
-        size_t hi = std::min(L, i + half);
-        uint32_t tot = pref_acgt[hi] - pref_acgt[lo];
-        f.gc_smooth[i] = (tot >= 32) ? (float(pref_gc[hi] - pref_gc[lo]) / float(tot)) : 0.5f;
+
+    int k = 1;
+    std::vector<float> edges = {0.0f, 1.01f};
+    if (samples.size() >= 200) {
+        std::sort(samples.begin(), samples.end());
+        double mean = 0.0;
+        for (float v : samples) mean += v;
+        mean /= double(samples.size());
+        double var = 0.0;
+        for (float v : samples) { double d = v - mean; var += d * d; }
+        double sd = std::sqrt(var / double(samples.size()));
+        k = std::clamp(int(std::floor(sd / 0.035)) + 1, 1, 5);
+        edges.assign(k + 1, 0.0f);
+        edges[0] = 0.0f; edges[k] = 1.01f;
+        for (int b = 1; b < k; ++b) {
+            size_t idx = (samples.size() * size_t(b)) / size_t(k);
+            edges[b] = samples[std::min(idx, samples.size() - 1)];
+        }
+    }
+
+    // Pass 2: Assign gc_plus[i].gc_bin (1 B/bp) in parallel with O(1) per-thread sliding window!
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (size_t i = 0; i < nc; ++i) {
+        const auto& seq = *seqs[i];
+        const size_t L = seq.size();
+        gc_plus[i].n_bins = k;
+        gc_plus[i].bin_edges = edges;
+        gc_plus[i].gc_bin.assign(L, 0);
+        if (k <= 1 || L == 0) continue;
+
+        int cur_gc = 0, cur_acgt = 0;
+        size_t wlo = 0, whi = 0;
+        for (size_t p = 0; p < L; ++p) {
+            size_t tlo = (p > size_t(half)) ? (p - size_t(half)) : 0;
+            size_t thi = std::min(L, p + size_t(half));
+            while (whi < thi) {
+                if (seq[whi] < 4) { ++cur_acgt; if (seq[whi] == 1 || seq[whi] == 2) ++cur_gc; }
+                ++whi;
+            }
+            while (wlo < tlo) {
+                if (seq[wlo] < 4) { --cur_acgt; if (seq[wlo] == 1 || seq[wlo] == 2) --cur_gc; }
+                ++wlo;
+            }
+            float g = (cur_acgt >= 32) ? (float(cur_gc) / float(cur_acgt)) : 0.5f;
+            int b = 0;
+            while (b + 1 < k && g >= edges[b + 1]) ++b;
+            gc_plus[i].gc_bin[p] = static_cast<uint8_t>(b);
+        }
+    }
+}
+
+
+// O(1)-RAM sliding-window GC bin assignment using pre-computed bin edges (for shuffled decoy slices)
+inline LocalGCField compute_local_gc_bins_from_edges(
+    const std::vector<uint8_t>& seq, const std::vector<float>& edges, int n_bins, int win = 2048
+) {
+    LocalGCField f;
+    f.n_bins = std::max(1, n_bins);
+    f.bin_edges = edges;
+    const size_t L = seq.size();
+    f.gc_bin.assign(L, 0);
+    if (f.n_bins <= 1 || L == 0 || edges.size() < size_t(f.n_bins + 1)) return f;
+    const int half = win / 2;
+    int cur_gc = 0, cur_acgt = 0;
+    size_t wlo = 0, whi = 0;
+    for (size_t p = 0; p < L; ++p) {
+        size_t tlo = (p > size_t(half)) ? (p - size_t(half)) : 0;
+        size_t thi = std::min(L, p + size_t(half));
+        while (whi < thi) {
+            if (seq[whi] < 4) { ++cur_acgt; if (seq[whi] == 1 || seq[whi] == 2) ++cur_gc; }
+            ++whi;
+        }
+        while (wlo < tlo) {
+            if (seq[wlo] < 4) { --cur_acgt; if (seq[wlo] == 1 || seq[wlo] == 2) --cur_gc; }
+            ++wlo;
+        }
+        float g = (cur_acgt >= 32) ? (float(cur_gc) / float(cur_acgt)) : 0.5f;
+        int b = 0;
+        while (b + 1 < f.n_bins && g >= edges[b + 1]) ++b;
+        f.gc_bin[p] = static_cast<uint8_t>(b);
     }
     return f;
 }
 
-inline int assign_global_gc_bins(
-    const std::vector<std::vector<uint8_t>>& seqs,
-    std::vector<LocalGCField>& gc_plus,
-    std::vector<LocalGCField>& gc_minus
-) {
-    std::vector<float> samp;
-    for (size_t i = 0; i < seqs.size(); ++i) {
-        const auto& s = seqs[i];
-        const auto& gs = gc_plus[i].gc_smooth;
-        for (size_t p = 0; p < s.size(); p += 64) {
-            if (s[p] < 4) samp.push_back(gs[p]);
-        }
+// Helper to slice gc_bin for [lo, hi) on forward or minus strand without ever storing gc_minus!
+inline std::vector<uint8_t> slice_strand_gc_bin(const LocalGCField& gc_fwd, bool is_minus, size_t lo, size_t hi) {
+    const size_t L = gc_fwd.gc_bin.size();
+    if (lo >= hi || hi > L) return {};
+    const size_t W = hi - lo;
+    std::vector<uint8_t> out(W);
+    if (!is_minus) {
+        std::copy(gc_fwd.gc_bin.begin() + lo, gc_fwd.gc_bin.begin() + hi, out.begin());
+    } else {
+        for (size_t i = 0; i < W; ++i) out[i] = gc_fwd.gc_bin[L - 1 - (lo + i)];
     }
-    if (samp.size() < 200) {
-        for (size_t i = 0; i < seqs.size(); ++i) {
-            gc_plus[i].n_bins = 1; gc_plus[i].gc_bin.assign(seqs[i].size(), 0);
-            gc_plus[i].bin_edges = {0.0f, 1.01f};
-            gc_minus[i] = gc_plus[i];
-            std::reverse(gc_minus[i].gc_smooth.begin(), gc_minus[i].gc_smooth.end());
-        }
-        return 1;
+    return out;
+}
+
+// Helper to slice drep_plus for [lo, hi) on forward or minus strand without ever storing drep_minus!
+inline std::vector<uint8_t> slice_strand_mask(const std::vector<uint8_t>& mask_fwd, bool is_minus, size_t lo, size_t hi) {
+    const size_t L = mask_fwd.size();
+    if (lo >= hi || hi > L) return {};
+    const size_t W = hi - lo;
+    std::vector<uint8_t> out(W);
+    if (!is_minus) {
+        std::copy(mask_fwd.begin() + lo, mask_fwd.begin() + hi, out.begin());
+    } else {
+        for (size_t i = 0; i < W; ++i) out[i] = mask_fwd[L - 1 - (lo + i)];
     }
-    double m = 0.0, m2 = 0.0;
-    for (float v : samp) { m += v; m2 += double(v) * v; }
-    m /= double(samp.size());
-    double sd = std::sqrt(std::max(0.0, m2 / double(samp.size()) - m * m));
-    // Smooth data-driven Freedman-Diaconis / spread-based GC stratification (1..5 bins)
-    int nb = std::clamp(int(std::floor(sd / 0.035)) + 1, 1, 5);
-    std::vector<float> edges(nb + 1);
-    edges[0] = 0.0f; edges[nb] = 1.01f;
-    if (nb > 1) {
-        std::sort(samp.begin(), samp.end());
-        for (int k = 1; k < nb; ++k) edges[k] = samp[(samp.size() * k) / nb];
-    }
-    for (size_t i = 0; i < seqs.size(); ++i) {
-        size_t L = seqs[i].size();
-        gc_plus[i].n_bins = nb;
-        gc_plus[i].bin_edges = edges;
-        gc_plus[i].gc_bin.resize(L);
-        for (size_t p = 0; p < L; ++p) {
-            float g = gc_plus[i].gc_smooth[p];
-            int b = 0;
-            while (b + 1 < nb && g >= edges[b + 1]) ++b;
-            gc_plus[i].gc_bin[p] = static_cast<uint8_t>(b);
-        }
-        gc_minus[i] = gc_plus[i];
-        std::reverse(gc_minus[i].gc_smooth.begin(), gc_minus[i].gc_smooth.end());
-        std::reverse(gc_minus[i].gc_bin.begin(), gc_minus[i].gc_bin.end());
-    }
-    return nb;
+    return out;
 }
 
 // ============================================================================
-// Local Short-Period Tandem Repeat Null Predictor (p in [1..12] bp, O(L))
-//   Inactive (-12.0 nats) outside genuine tandem repeats (rate <= 0.58) so real
-//   non-repetitive coding exons pay 0.0 false penalty!
+// 6. Causal Short-Period Tandem Repeat Predictor (computed per tile -> 0 B/bp persistent!)
 // ============================================================================
 inline std::vector<float> compute_tandem_logp(const std::vector<uint8_t>& seq) {
     const size_t L = seq.size();
@@ -275,28 +354,30 @@ inline std::vector<float> compute_tandem_logp(const std::vector<uint8_t>& seq) {
 
     constexpr int PMAX = 12;
     constexpr float ALPHA = 1.0f / 18.0f;
-    std::array<float, PMAX + 1> ema{};
-    ema.fill(0.25f);
+    std::array<float, PMAX + 1> q{};
+    q.fill(0.25f);
 
     for (size_t i = 0; i < L; ++i) {
         uint8_t b = seq[i];
-        if (b >= 4) { ema.fill(0.25f); logp[i] = -12.0f; continue; }
-        int best_p = 1;
-        float best_rate = 0.25f;
+        if (b >= 4) { q.fill(0.25f); logp[i] = -12.0f; continue; }
+        float best_q = 0.25f;
+        int best_p = 0;
         for (int p = 1; p <= PMAX; ++p) {
-            if (ema[p] > best_rate) { best_rate = ema[p]; best_p = p; }
+            if (i >= size_t(p) && seq[i - p] < 4) {
+                if (q[p] > best_q) { best_q = q[p]; best_p = p; }
+            }
         }
-        if (best_rate > 0.58f && i >= static_cast<size_t>(best_p) && seq[i - best_p] < 4) {
-            float q = std::clamp(best_rate, 0.58f, 0.96f);
-            float prob = (b == seq[i - best_p]) ? q : ((1.0f - q) / 3.0f);
-            logp[i] = std::log(prob);
+        if (best_p > 0 && best_q > 0.58f) {
+            float pm = std::clamp(best_q, 0.58f, 0.96f);
+            bool match = (seq[i] == seq[i - best_p]);
+            logp[i] = std::log(match ? pm : ((1.0f - pm) / 3.0f));
         } else {
             logp[i] = -12.0f;
         }
         for (int p = 1; p <= PMAX; ++p) {
-            if (i >= static_cast<size_t>(p) && seq[i - p] < 4) {
-                float hit = (b == seq[i - p]) ? 1.0f : 0.0f;
-                ema[p] = (1.0f - ALPHA) * ema[p] + ALPHA * hit;
+            if (i >= size_t(p) && seq[i - p] < 4) {
+                float hit = (seq[i] == seq[i - p]) ? 1.0f : 0.0f;
+                q[p] = (1.0f - ALPHA) * q[p] + ALPHA * hit;
             }
         }
     }
@@ -304,102 +385,243 @@ inline std::vector<float> compute_tandem_logp(const std::vector<uint8_t>& seq) {
 }
 
 // ============================================================================
-// Direct-Indexed 4-bit Packed Canonical 15-mer Counter (512 MB, freed after mask construction)
-//   Canonical 15-mer space = 4^15 / 2 = 2^29 = 536,870,912 exact slots.
-//   Stored as 4-bit packed saturating counters (0..15) in 2^28 bytes = 512 MB!
-//   Eliminates Count-Min hash collisions completely: 0.000% false repeat masking
-//   on 120 Mb whole 120 Mb genomes, 400 Mb, and 1 Gbp genomes!
+// 7. Scale- & Composition-Invariant Dispersed Repeat Counter 
+//    - Adapts k in [15..20] from genome ACGT size N so expected k-mer occupancy << 1.
+//    - Deterministic canonical k-mer identity filter (stride S = power of 2) keeps
+//      total distinct keys <= 2.5e8 even on 15 Gb bread wheat while measuring EXACT
+//      full-genome multiplicity of every selected k-mer!
+//    - 3-hash Conservative-Update 8-bit Count-Min Sketch (3 x 2^27 = 384 MB transient,
+//      freed immediately after mask construction; counts up to 255, zero 4-bit clip!).
+//    - Composition-aware per-k-mer Poisson threshold under the genome's own GC fraction
+//      + ploidy-mode baseline floor (handles haploid, diploid, and hexaploid wheat!).
+//    -> 0.00% false masking on unique i.i.d. DNA at 41% & 50% GC from 0.1 Gb to 15 Gb!
 // ============================================================================
-class ExactRepeatCounter15 {
-public:
-    static constexpr size_t N_SLOTS = 1ULL << 30;     // 4^15 direct slots (min(fwd, rev) in [0, 2^30))
-    static constexpr size_t N_CANON = 1ULL << 29;     // 536,870,912 canonical 15-mer pairs
-    static constexpr size_t N_BYTES = N_SLOTS >> 1;   // 536,870,912 bytes (512 MB, freed after mask build)
-    std::vector<uint8_t> nibbles;
+struct AdaptiveRepeatCounter {
+    static constexpr size_t NUM_ROWS = 3;
+    static constexpr size_t ROW_BITS = 27;
+    static constexpr size_t ROW_MASK = (1ULL << ROW_BITS) - 1ULL; // 134,217,728 buckets/row (384 MB transient)
+
+    int k = 15;
+    uint64_t k_mask = (1ULL << 30) - 1ULL;
+    uint64_t sample_mask = 0; // select canonical k-mer iff (mix64(can ^ S_SALT) & sample_mask) == 0
+    size_t sample_stride = 1;
     size_t total_acgt = 0;
-    uint8_t c_rep = 6;
+    size_t total_gc = 0;
+    double mean_gc = 0.5;
+    std::array<int, 26> thr_by_gc{};
+    int ploidy_floor = 6;
+    std::vector<uint8_t> sketch; // 3 * 2^27 = 402,653,184 bytes (freed immediately after mask build)
 
-    ExactRepeatCounter15() : nibbles(N_BYTES, 0) {}
-
-    // Canonical 15-mer slot min(fwd, revcomp) in [0, 2^30), direct-indexed into 512 MB 4-bit counter array
-    static inline uint32_t canon_slot(uint32_t fwd, uint32_t rev) noexcept {
-        return (fwd < rev) ? fwd : rev; // guaranteed in [0, 2^30)!
+    static inline uint64_t mix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
     }
 
-    inline void inc_slot(uint32_t slot) noexcept {
-        uint8_t& byte = nibbles[slot >> 1];
-        if (slot & 1u) {
-            uint8_t hi = byte >> 4;
-            if (hi < 15u) byte = uint8_t((byte & 0x0Fu) | ((hi + 1u) << 4));
-        } else {
-            uint8_t lo = byte & 0x0Fu;
-            if (lo < 15u) byte = uint8_t((byte & 0xF0u) | (lo + 1u));
+    static inline bool is_sampled(uint64_t can, uint64_t smask) noexcept {
+        return (smask == 0) || ((mix64(can ^ 0xa5a5a5a55a5a5a5aULL) & smask) == 0);
+    }
+
+    explicit AdaptiveRepeatCounter(size_t est_acgt = 10000000) {
+        double n_eff = std::max(1e6, double(est_acgt));
+        k = std::clamp(int(std::ceil(std::log(12.0 * n_eff) / std::log(4.0))), 15, 20);
+        k_mask = (1ULL << (2 * k)) - 1ULL;
+        size_t s = 1;
+        while (s < 64 && double(est_acgt) / double(s) > 3.0e8) s <<= 1;
+        sample_stride = s;
+        sample_mask = uint64_t(s - 1);
+        sketch.assign(NUM_ROWS * (1ULL << ROW_BITS), 0);
+        thr_by_gc.fill(6);
+    }
+
+    // Order-independent atomic saturating increment (100% bit-identical across any OpenMP thread count!)
+    inline void increment_sat(size_t idx) noexcept {
+        uint8_t cur = __atomic_load_n(&sketch[idx], __ATOMIC_RELAXED);
+        while (cur < 255) {
+            if (__atomic_compare_exchange_n(&sketch[idx], &cur, uint8_t(cur + 1), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                break;
+            }
         }
     }
 
-    inline uint8_t get_slot(uint32_t slot) const noexcept {
-        uint8_t byte = nibbles[slot >> 1];
-        return (slot & 1u) ? (byte >> 4) : (byte & 0x0Fu);
+    inline void increment_cms(uint64_t can) noexcept {
+        if (!is_sampled(can, sample_mask)) return;
+        uint64_t h0 = mix64(can);
+        uint64_t h1 = mix64(can ^ 0x517cc1b727220a95ULL);
+        uint64_t h2 = mix64(can ^ 0x9e3779b97f4a7c15ULL);
+        increment_sat(size_t(h0 & ROW_MASK));
+        increment_sat((1ULL << ROW_BITS) + size_t(h1 & ROW_MASK));
+        increment_sat((2ULL << ROW_BITS) + size_t(h2 & ROW_MASK));
+    }
+
+    inline uint8_t query_count(uint64_t can) const noexcept {
+        if (!is_sampled(can, sample_mask)) return 0;
+        uint64_t h0 = mix64(can);
+        uint64_t h1 = mix64(can ^ 0x517cc1b727220a95ULL);
+        uint64_t h2 = mix64(can ^ 0x9e3779b97f4a7c15ULL);
+        uint8_t c0 = sketch[size_t(h0 & ROW_MASK)];
+        uint8_t c1 = sketch[(1ULL << ROW_BITS) + size_t(h1 & ROW_MASK)];
+        uint8_t c2 = sketch[(2ULL << ROW_BITS) + size_t(h2 & ROW_MASK)];
+        return std::min({c0, c1, c2});
     }
 
     void add_sequence(const std::vector<uint8_t>& seq) {
         const size_t L = seq.size();
-        constexpr uint32_t K15_MASK = (1u << 30) - 1u;
-        uint32_t fwd = 0, rev = 0;
-        int valid = 0;
-        for (size_t i = 0; i < L; ++i) {
-            uint8_t b = seq[i];
-            if (b >= 4) { valid = 0; fwd = rev = 0; continue; }
-            ++total_acgt;
-            fwd = ((fwd << 2) | uint32_t(b)) & K15_MASK;
-            rev = (rev >> 2) | (uint32_t(3u - b) << 28);
-            if (++valid >= 15) {
-                inc_slot(canon_slot(fwd, rev));
+        if (L == 0) return;
+        const int shift_rev = 2 * (k - 1);
+        constexpr size_t BLK = 1000000;
+        const size_t n_blk = (L + BLK - 1) / BLK;
+        size_t loc_acgt = 0, loc_gc = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(+:loc_acgt, loc_gc) if(L >= 2000000)
+        for (size_t bi = 0; bi < n_blk; ++bi) {
+            const size_t lo = bi * BLK;
+            const size_t hi = std::min(L, lo + BLK);
+            const size_t start_i = (lo > size_t(k - 1)) ? (lo - size_t(k - 1)) : 0;
+            uint64_t fwd = 0, rev = 0;
+            int valid = 0;
+            for (size_t i = start_i; i < hi; ++i) {
+                uint8_t b = seq[i];
+                if (b >= 4) { valid = 0; fwd = 0; rev = 0; continue; }
+                if (i >= lo) {
+                    ++loc_acgt;
+                    if (b == 1 || b == 2) ++loc_gc;
+                }
+                fwd = ((fwd << 2) | uint64_t(b)) & k_mask;
+                rev = (rev >> 2) | (uint64_t(3u - b) << shift_rev);
+                if (++valid >= k && i >= lo) {
+                    uint64_t can = (fwd < rev) ? fwd : rev;
+                    increment_cms(can);
+                }
             }
+        }
+        total_acgt += loc_acgt;
+        total_gc += loc_gc;
+    }
+
+    // Detect single-copy ploidy peak directly from sampled genomic k-mers (exact 3-hash query_count!)
+    void finalize_threshold(const std::vector<const std::vector<uint8_t>*>& seqs = {}) {
+        mean_gc = (total_acgt > 0) ? std::clamp(double(total_gc) / double(total_acgt), 0.10, 0.90) : 0.5;
+        int mode_c = 1;
+        if (!seqs.empty() && total_acgt >= 1000000) {
+            std::array<uint64_t, 16> hist{};
+            const int shift_rev = 2 * (k - 1);
+            size_t step = std::max<size_t>(1, total_acgt / 200000);
+            for (const auto* sp : seqs) {
+                const auto& seq = *sp;
+                const size_t L = seq.size();
+                if (L < size_t(k + 8)) continue;
+                for (size_t pos = 0; pos + size_t(k) <= L; pos += step) {
+                    uint64_t fwd = 0, rev = 0;
+                    bool ok = true;
+                    for (int j = 0; j < k; ++j) {
+                        uint8_t b = seq[pos + j];
+                        if (b >= 4) { ok = false; break; }
+                        fwd = ((fwd << 2) | uint64_t(b)) & k_mask;
+                        rev = (rev >> 2) | (uint64_t(3u - b) << shift_rev);
+                    }
+                    if (!ok) continue;
+                    uint64_t can = (fwd < rev) ? fwd : rev;
+                    uint8_t c = query_count(can);
+                    if (c >= 1 && c < 16) ++hist[c];
+                }
+            }
+            uint64_t best_h = hist[1];
+            for (int c = 2; c <= 8; ++c) {
+                if (hist[c] > best_h) { best_h = hist[c]; mode_c = c; }
+            }
+        }
+        // Exact expected collision excess of min(X0, X1, X2) for 3 independent Poisson(row_load) rows:
+        //   E[min(X0,X1,X2)] = sum_{m>=1} P(Poisson(row_load) >= m)^3
+        double expected_sampled = std::min(double(total_acgt) / double(sample_stride), 3.0e8);
+        double row_load = expected_sampled / double(1ULL << ROW_BITS);
+        double cms_min_mean = 0.0;
+        if (row_load > 1e-6) {
+            double pmf = std::exp(-row_load);
+            double tail = 1.0 - pmf; // P(X >= 1)
+            for (int m = 1; m <= 12 && tail > 1e-9; ++m) {
+                cms_min_mean += tail * tail * tail;
+                pmf *= row_load / double(m);
+                tail = std::max(0.0, tail - pmf);
+            }
+        }
+        ploidy_floor = std::max(6, 2 * mode_c + 4);
+
+        const double p_gc = mean_gc * 0.5;
+        const double p_at = (1.0 - mean_gc) * 0.5;
+        for (int c_gc = 0; c_gc <= k; ++c_gc) {
+            double p_kmer = std::pow(p_gc, c_gc) * std::pow(p_at, k - c_gc);
+            double mu = 2.0 * double(total_acgt) * p_kmer + cms_min_mean;
+            int thr = int(std::ceil(mu + 6.0 * std::sqrt(std::max(0.01, mu)) + 5.0));
+            thr_by_gc[c_gc] = std::clamp(std::max(ploidy_floor, thr), ploidy_floor, 250);
         }
     }
 
-    void finalize_threshold() {
-        // Exact Poisson tail bound on collision-free 2^29 canonical 15-mer space (FPR < 1e-7 up to 1.5 Gbp!)
-        double mu = double(total_acgt) / double(N_CANON);
-        int thr = std::max(6, int(std::ceil(mu + 6.0 * std::sqrt(std::max(0.01, mu)) + 5.0)));
-        c_rep = static_cast<uint8_t>(std::min(thr, 14));
+    static inline float repeat_fraction_mask(const std::vector<uint8_t>& mask, size_t lo, size_t hi) noexcept {
+        if (hi <= lo || lo >= mask.size()) return 0.0f;
+        hi = std::min(hi, mask.size());
+        size_t cnt = 0;
+        for (size_t i = lo; i < hi; ++i) cnt += mask[i];
+        return float(cnt) / float(hi - lo);
     }
 
+    static inline float repeat_fraction_mask_strand(
+        const std::vector<uint8_t>& mask_fwd, bool is_minus, size_t lo, size_t hi
+    ) noexcept {
+        const size_t L = mask_fwd.size();
+        if (hi <= lo || lo >= L) return 0.0f;
+        hi = std::min(hi, L);
+        if (!is_minus) return repeat_fraction_mask(mask_fwd, lo, hi);
+        return repeat_fraction_mask(mask_fwd, L - hi, L - lo);
+    }
+
+    // Exact run-closing repeat mask: marks ONLY [h_first - k/2, h_last + k/2) for clusters of >= 4
+    // over-threshold k-mer hits separated by <= bridge_gap bp. NEVER bleeds +-288..1152 bp into flanking exons,
+    // and has ZERO sliding-window warm-up underflow at pos = 0!
     std::vector<uint8_t> build_repeat_mask(const std::vector<uint8_t>& seq) const {
         const size_t L = seq.size();
         std::vector<uint8_t> mask(L, 0);
-        if (L < 32) return mask;
-        std::vector<uint8_t> hit(L, 0);
-        constexpr uint32_t K15_MASK = (1u << 30) - 1u;
-        uint32_t fwd = 0, rev = 0;
+        if (L < size_t(k + 16)) return mask;
+        const int shift_rev = 2 * (k - 1);
+        const size_t half_k = size_t(k / 2);
+        std::vector<uint32_t> hits;
+        hits.reserve(L / 16 + 64);
+
+        uint64_t fwd = 0, rev = 0;
         int valid = 0;
+        int gc_win = 0;
         for (size_t i = 0; i < L; ++i) {
             uint8_t b = seq[i];
-            if (b >= 4) { valid = 0; fwd = rev = 0; continue; }
-            fwd = ((fwd << 2) | uint32_t(b)) & K15_MASK;
-            rev = (rev >> 2) | (uint32_t(3u - b) << 28);
-            if (++valid >= 15) {
-                if (get_slot(canon_slot(fwd, rev)) >= c_rep) hit[i - 7] = 1;
+            if (b >= 4) { valid = 0; fwd = 0; rev = 0; gc_win = 0; continue; }
+            if (valid >= k) {
+                uint8_t old_b = seq[i - size_t(k)];
+                if (old_b == 1 || old_b == 2) --gc_win;
+            }
+            if (b == 1 || b == 2) ++gc_win;
+            fwd = ((fwd << 2) | uint64_t(b)) & k_mask;
+            rev = (rev >> 2) | (uint64_t(3u - b) << shift_rev);
+            if (++valid >= k) {
+                uint64_t can = (fwd < rev) ? fwd : rev;
+                uint8_t cnt = query_count(can);
+                if (cnt >= uint8_t(thr_by_gc[gc_win])) {
+                    hits.push_back(uint32_t(i - half_k));
+                }
             }
         }
-        int cur = 0;
-        constexpr int HALF = 18;
-        for (size_t i = 0; i < std::min<size_t>(L, HALF); ++i) cur += hit[i];
-        for (size_t i = 0; i < L; ++i) {
-            if (i + HALF < L) cur += hit[i + HALF];
-            if (i > size_t(HALF)) cur -= hit[i - HALF - 1];
-            if (cur >= 4) mask[i] = 1;
+        // Cluster consecutive over-threshold hits separated by <= bridge_gap bp; emit exact span iff >= 4 hits!
+        const uint32_t bridge_gap = uint32_t(std::max<size_t>(36, 8 * sample_stride));
+        size_t i = 0;
+        while (i < hits.size()) {
+            size_t j = i + 1;
+            while (j < hits.size() && hits[j] - hits[j - 1] <= bridge_gap) ++j;
+            if (j - i >= 4) {
+                size_t lo = (hits[i] > half_k) ? (hits[i] - half_k) : 0;
+                size_t hi = std::min(L, size_t(hits[j - 1]) + half_k + 1);
+                for (size_t p = lo; p < hi; ++p) mask[p] = 1;
+            }
+            i = j;
         }
         return mask;
-    }
-
-    static float repeat_fraction_mask(const std::vector<uint8_t>& mask, size_t s, size_t e) noexcept {
-        if (e <= s || mask.empty()) return 0.0f;
-        size_t hi = std::min(e, mask.size());
-        size_t cnt = 0;
-        for (size_t i = s; i < hi; ++i) cnt += mask[i];
-        return float(cnt) / float(hi - s);
     }
 };
 

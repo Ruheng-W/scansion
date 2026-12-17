@@ -231,7 +231,8 @@ inline std::vector<SparseEvent> extract_sparse_events(
     const StrandEvidence& ev,
     bool enable_splicing,
     bool allow_alt_starts,
-    bool compute_iir
+    bool compute_iir,
+    const GeneticCode& gcode = GeneticCode::from_table(1)
 ) {
     const size_t L = seq.size();
     std::vector<SparseEvent> events;
@@ -255,7 +256,7 @@ inline std::vector<SparseEvent> extract_sparse_events(
                 events.push_back({uint32_t(i), EV_START, uint8_t(b0 == 2 ? 1 : 2), 0, 0, 0.0f});
             }
         }
-        if (b0 == 3 && b2 < 4 && is_stop_codon(b0, b1, b2)) {
+        if (b0 == 3 && b2 < 4 && is_stop_codon(b0, b1, b2, gcode)) {
             events.push_back({uint32_t(i), EV_STOP, 0, 0, 0, 0.0f});
         }
         if (enable_splicing && i >= 3 && i + 4 < L) {
@@ -293,10 +294,13 @@ inline std::vector<SparseEvent> extract_sparse_events(
     std::vector<float> iir_feats;
     bool need_iir = compute_iir && (bnd.donor_cal.fitted || bnd.acc_cal.fitted || bnd.start_cal.fitted);
     if (need_iir) {
-        std::vector<uint32_t> pos_vec(events.size());
-        for (size_t k = 0; k < events.size(); ++k) pos_vec[k] = events[k].pos;
+        size_t n_in = events.size();
+        while (n_in > 0 && events[n_in - 1].pos >= L) --n_in;
+        std::vector<uint32_t> pos_vec(n_in);
+        for (size_t k = 0; k < n_in; ++k) pos_vec[k] = events[k].pos;
         const std::vector<float>* rcov = ev.rna_cov.empty() ? nullptr : &ev.rna_cov;
         iir_feats = compute_tiled_iir_at_events(seq, pos_vec, rcov);
+        iir_feats.resize(events.size() * IIR_FEAT_DIM, 0.0f);
     }
 
     #pragma omp parallel for schedule(static) if(events.size() > 50000)
@@ -496,7 +500,8 @@ inline DecodeResult decode_strand_exact(
     const std::vector<SparseEvent>& events,
     bool allow_operon_overlap,
     bool allow_partial_5p,
-    bool allow_partial_3p
+    bool allow_partial_3p,
+    const GeneticCode& gcode = GeneticCode::from_table(1)
 ) {
     const size_t L = seq.size();
     const size_t M = events.size();
@@ -722,7 +727,7 @@ inline DecodeResult decode_strand_exact(
             auto ev_it = (e.flags & 1) ? ev.evid_introns_by_acc.find(x) : ev.evid_introns_by_acc.end();
 
             for (int sig = 0; sig < 6; ++sig) {
-                if (!sigma_allows_acceptor(sig, seq.data(), acc_exon_start, L)) continue;
+                if (!sigma_allows_acceptor(sig, seq.data(), acc_exon_start, L, gcode)) continue;
                 int phase = SIGMA_PHASE[sig];
                 int f_next = exon_frame_after_intron(acc_exon_start, phase);
 

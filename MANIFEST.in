@@ -1,0 +1,3 @@
+include LICENSE CITATION.cff README.md
+recursive-include src/scansion/_core *.hpp *.cpp
+prune src/scansion/bin

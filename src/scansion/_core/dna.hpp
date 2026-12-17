@@ -1,7 +1,6 @@
 #pragma once
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
 #include <random>
 #include <string>
@@ -21,7 +20,7 @@ inline uint8_t encode_base(char c) noexcept {
 }
 
 inline uint8_t comp_base(uint8_t b) noexcept {
-    return (b < 4) ? static_cast<uint8_t>(3 - b) : 4;
+    return (b < 4) ? static_cast<uint8_t>(3u - b) : 4u;
 }
 
 inline std::vector<uint8_t> encode_seq(const std::string& s) {
@@ -30,58 +29,100 @@ inline std::vector<uint8_t> encode_seq(const std::string& s) {
     return out;
 }
 
-inline std::vector<uint8_t> revcomp_seq(const std::vector<uint8_t>& seq) {
-    const size_t n = seq.size();
+inline std::vector<uint8_t> revcomp_seq(const std::vector<uint8_t>& s) {
+    const size_t n = s.size();
     std::vector<uint8_t> rc(n);
-    for (size_t i = 0; i < n; ++i) rc[i] = comp_base(seq[n - 1 - i]);
+    for (size_t i = 0; i < n; ++i) rc[i] = comp_base(s[n - 1 - i]);
     return rc;
 }
 
-// Standard genetic code: codon index = (b0<<4)|(b1<<2)|b2 -> AA in 0..19, STOP=20
-// Order of AAs: A,C,D,E,F,G,H,I,K,L,M,N,P,Q,R,S,T,V,W,Y (20=*)
-inline constexpr std::array<uint8_t, 64> CODON_TO_AA = {
-    // AAA=K, AAC=N, AAG=K, AAT=N, ACA=T, ACC=T, ACG=T, ACT=T
-    8, 11, 8, 11, 16, 16, 16, 16,
-    // AGA=R, AGC=S, AGG=R, AGT=S, ATA=I, ATC=I, ATG=M, ATT=I
-    14, 15, 14, 15, 7, 7, 10, 7,
-    // CAA=Q, CAC=H, CAG=Q, CAT=H, CCA=P, CCC=P, CCG=P, CCT=P
-    13, 6, 13, 6, 12, 12, 12, 12,
-    // CGA=R, CGC=R, CGG=R, CGT=R, CTA=L, CTC=L, CTG=L, CTT=L
-    14, 14, 14, 14, 9, 9, 9, 9,
-    // GAA=E, GAC=D, GAG=E, GAT=D, GCA=A, GCC=A, GCG=A, GCT=A
-    3, 2, 3, 2, 0, 0, 0, 0,
-    // GGA=G, GGC=G, GGG=G, GGT=G, GTA=V, GTC=V, GTG=V, GTT=V
-    5, 5, 5, 5, 17, 17, 17, 17,
-    // TAA=*, TAC=Y, TAG=*, TAT=Y, TCA=S, TCC=S, TCG=S, TCT=S
-    20, 19, 20, 19, 15, 15, 15, 15,
-    // TGA=*, TGC=C, TGG=W, TGT=C, TTA=L, TTC=F, TTG=L, TTT=F
-    20, 1, 18, 1, 9, 4, 9, 4
+inline std::vector<uint8_t> slice_strand_seq(const std::vector<uint8_t>& fwd, bool is_minus, size_t lo, size_t hi) {
+    const size_t L = fwd.size();
+    if (lo >= hi || hi > L) return {};
+    const size_t W = hi - lo;
+    std::vector<uint8_t> out(W);
+    if (!is_minus) {
+        std::copy(fwd.begin() + lo, fwd.begin() + hi, out.begin());
+    } else {
+        for (size_t i = 0; i < W; ++i) out[i] = comp_base(fwd[L - 1 - (lo + i)]);
+    }
+    return out;
+}
+
+inline int codon_idx(const uint8_t* s, size_t pos) noexcept {
+    uint8_t a = s[pos], b = s[pos + 1], c = s[pos + 2];
+    if ((a | b | c) >= 4) return -1;
+    return (int(a) << 4) | (int(b) << 2) | int(c);
+}
+
+// Parameterized Translation Table (Table 1/11 Standard, Table 4 Mold/Mycoplasma, Table 6 Ciliate)
+struct GeneticCode {
+    int table_id = 1;
+    std::array<bool, 64> stop_mask{};
+    int n_sense = 61;
+    bool stop_taa = true;
+    bool stop_tag = true;
+    bool stop_tga = true;
+
+    static GeneticCode from_table(int tid) noexcept {
+        GeneticCode gc;
+        gc.table_id = tid;
+        gc.stop_mask.fill(false);
+        if (tid == 4) {
+            gc.stop_taa = true; gc.stop_tag = true; gc.stop_tga = false;
+            gc.stop_mask[48] = true; gc.stop_mask[50] = true;
+            gc.n_sense = 62;
+        } else if (tid == 6) {
+            gc.stop_taa = false; gc.stop_tag = false; gc.stop_tga = true;
+            gc.stop_mask[56] = true;
+            gc.n_sense = 63;
+        } else {
+            gc.table_id = (tid == 11) ? 11 : 1;
+            gc.stop_taa = true; gc.stop_tag = true; gc.stop_tga = true;
+            gc.stop_mask[48] = true; gc.stop_mask[50] = true; gc.stop_mask[56] = true;
+            gc.n_sense = 61;
+        }
+        return gc;
+    }
+
+    inline bool is_stop_idx(int c) const noexcept {
+        return (c >= 0 && c < 64) ? stop_mask[c] : false;
+    }
+
+    inline bool is_stop_bases(uint8_t a, uint8_t b, uint8_t c) const noexcept {
+        if ((a | b | c) >= 4) return false;
+        return stop_mask[(int(a) << 4) | (int(b) << 2) | int(c)];
+    }
+
+    inline double local_stop_prob(double g) const noexcept {
+        double a = (1.0 - g) * 0.5, gg = g * 0.5;
+        double ps = 0.0;
+        if (stop_taa) ps += a * a * a;
+        if (stop_tag) ps += a * a * gg;
+        if (stop_tga) ps += a * gg * a;
+        return ps;
+    }
 };
 
-inline bool is_stop_codon(uint8_t b0, uint8_t b1, uint8_t b2) noexcept {
-    if (b0 != 3) return false; // must start with T
-    // TAA (3,0,0), TAG (3,0,2), TGA (3,2,0)
-    return (b1 == 0 && (b2 == 0 || b2 == 2)) || (b1 == 2 && b2 == 0);
+inline bool is_stop_idx(int c, const GeneticCode& gc) noexcept { return gc.is_stop_idx(c); }
+inline bool is_stop_idx(int c) noexcept { return c == 48 || c == 50 || c == 56; }
+inline bool is_stop_codon(uint8_t a, uint8_t b, uint8_t c, const GeneticCode& gc) noexcept {
+    return gc.is_stop_bases(a, b, c);
+}
+inline bool is_stop_codon(uint8_t a, uint8_t b, uint8_t c) noexcept {
+    return a == 3 && ((b == 0 && (c == 0 || c == 2)) || (b == 2 && c == 0));
 }
 
-inline bool is_stop_idx(int c) noexcept {
-    return c == 48 || c == 50 || c == 56; // TAA=48, TAG=50, TGA=56
-}
+inline bool is_atg(uint8_t a, uint8_t b, uint8_t c) noexcept { return a == 0 && b == 3 && c == 2; }
+inline bool is_alt_start(uint8_t a, uint8_t b, uint8_t c) noexcept { return (a == 2 || a == 3) && b == 3 && c == 2; }
 
-inline int codon_idx(const uint8_t* seq, size_t pos) noexcept {
-    uint8_t b0 = seq[pos], b1 = seq[pos + 1], b2 = seq[pos + 2];
-    if ((b0 | b1 | b2) >= 4) return -1;
-    return (int(b0) << 4) | (int(b1) << 2) | int(b2);
-}
-
-// 6 Exact Split-Codon Phase-Border States Sigma_6:
-//   0: phase 0 (complete codon ends at donor-1)
-//   1: phase 1, last base before donor is T  (forbids acceptor starting with AA, AG, GA)
-//   2: phase 1, last base before donor != T
-//   3: phase 2, last 2 bases before donor are TA (forbids acceptor starting with A, G)
-//   4: phase 2, last 2 bases before donor are TG (forbids acceptor starting with A)
-//   5: phase 2, last 2 bases before donor are other
+// 6 Exact Split-Codon Phase-Border States Sigma_6
+static constexpr int NUM_SIGMA = 6;
 inline constexpr int SIGMA_PHASE[6] = {0, 1, 1, 2, 2, 2};
+
+inline int intron_phase_at_donor(size_t donor_pos, int exon_frame) noexcept {
+    return static_cast<int>((donor_pos + 3 - static_cast<size_t>(exon_frame)) % 3);
+}
 
 inline int donor_sigma(const uint8_t* seq, size_t donor_pos, int phase) noexcept {
     if (phase == 0) return 0;
@@ -89,7 +130,6 @@ inline int donor_sigma(const uint8_t* seq, size_t donor_pos, int phase) noexcept
         if (donor_pos < 1) return 2;
         return (seq[donor_pos - 1] == 3) ? 1 : 2;
     }
-    // phase == 2
     if (donor_pos < 2) return 5;
     uint8_t b0 = seq[donor_pos - 2], b1 = seq[donor_pos - 1];
     if (b0 == 3 && b1 == 0) return 3; // TA
@@ -97,128 +137,109 @@ inline int donor_sigma(const uint8_t* seq, size_t donor_pos, int phase) noexcept
     return 5;
 }
 
-// Check if intron state `sigma` can join cleanly to exon starting at `acc_exon_start` (first base AFTER AG/AC)
-inline bool sigma_allows_acceptor(int sigma, const uint8_t* seq, size_t acc_exon_start, size_t L) noexcept {
+inline bool sigma_allows_acceptor(
+    int sigma, const uint8_t* seq, size_t acc_exon_start, size_t L,
+    const GeneticCode& gc = GeneticCode::from_table(1)
+) noexcept {
     if (sigma == 0 || sigma == 2 || sigma == 5) return true;
-    if (sigma == 1) { // T | b1 b2
+    if (sigma == 1) {
         if (acc_exon_start + 1 >= L) return true;
         uint8_t b1 = seq[acc_exon_start], b2 = seq[acc_exon_start + 1];
-        if ((b1 == 0 && (b2 == 0 || b2 == 2)) || (b1 == 2 && b2 == 0)) return false;
+        if (b1 == 0 && b2 == 0 && gc.stop_taa) return false;
+        if (b1 == 0 && b2 == 2 && gc.stop_tag) return false;
+        if (b1 == 2 && b2 == 0 && gc.stop_tga) return false;
         return true;
     }
-    if (sigma == 3) { // TA | b2
+    if (sigma == 3) {
         if (acc_exon_start >= L) return true;
         uint8_t b2 = seq[acc_exon_start];
-        return !(b2 == 0 || b2 == 2);
+        if (b2 == 0 && gc.stop_taa) return false;
+        if (b2 == 2 && gc.stop_tag) return false;
+        return true;
     }
-    // sigma == 4: TG | b2
     if (acc_exon_start >= L) return true;
-    return seq[acc_exon_start] != 0;
+    return !(seq[acc_exon_start] == 0 && gc.stop_tga);
 }
 
-// Compute the reading frame `f = (exon_start - phase_offset) mod 3` of the exon starting at `acc_exon_start`
-// after an intron in phase `p` (where `p` bases were before donor, so `(3 - p) % 3` bases complete the split codon).
 inline int exon_frame_after_intron(size_t acc_exon_start, int intron_phase) noexcept {
-    int rem = (3 - intron_phase) % 3; // bases at start of exon completing the split codon
+    int rem = (3 - intron_phase) % 3;
     return static_cast<int>((acc_exon_start + rem) % 3);
 }
 
-// Phase leaving an exon in reading frame `f` at donor position `donor_pos` (first base of intron, i.e., exclusive end of exon)
-inline int intron_phase_at_donor(size_t donor_pos, int exon_frame) noexcept {
-    return static_cast<int>((donor_pos + 3 - exon_frame) % 3);
-}
-
-// Exact Altschul-Erickson (1985) local-window Eulerian dinucleotide-preserving shuffle
-inline std::vector<uint8_t> euler_dinuc_shuffle(const std::vector<uint8_t>& seq, uint64_t seed = 20261215ULL, size_t win = 2000) {
-    const size_t n = seq.size();
+// Exact Altschul-Erickson (1985) Local Dinucleotide-Preserving Eulerian Shuffle
+inline std::vector<uint8_t> euler_dinuc_shuffle(
+    const std::vector<uint8_t>& seq, uint64_t seed = 20261215ULL, size_t win = 2000
+) {
     std::vector<uint8_t> out = seq;
     std::mt19937_64 rng(seed);
+    const size_t n = seq.size();
+    for (size_t base = 0; base < n; base += win) {
+        size_t hi = std::min(n, base + win);
+        size_t pos = base;
+        while (pos < hi) {
+            while (pos < hi && seq[pos] >= 4) ++pos;
+            size_t seg_lo = pos;
+            while (pos < hi && seq[pos] < 4) ++pos;
+            size_t seg_hi = pos;
+            size_t m = seg_hi - seg_lo;
+            if (m <= 3) continue;
 
-    auto shuffle_seg = [&](size_t s, size_t e) {
-        const size_t m = e - s;
-        if (m <= 3) return;
-        std::array<std::vector<uint8_t>, 4> edges;
-        for (int b = 0; b < 4; ++b) edges[b].reserve(m / 3 + 4);
-        for (size_t i = s; i + 1 < e; ++i) edges[seq[i]].push_back(seq[i + 1]);
-        uint8_t last = seq[e - 1];
-        bool present[4] = {false, false, false, false};
-        for (int b = 0; b < 4; ++b) present[b] = (!edges[b].empty() || b == last);
+            std::array<std::vector<uint8_t>, 4> adj;
+            for (int v = 0; v < 4; ++v) adj[v].reserve(m / 3 + 4);
+            for (size_t i = seg_lo; i + 1 < seg_hi; ++i) adj[seq[i]].push_back(seq[i + 1]);
+            const uint8_t start_v = seq[seg_lo];
+            const uint8_t end_v = seq[seg_hi - 1];
 
-        int last_edge[4] = {-1, -1, -1, -1};
-        bool found = false;
-        for (int attempt = 0; attempt < 64; ++attempt) {
-            bool ok = true;
-            for (int b = 0; b < 4; ++b) {
-                last_edge[b] = -1;
-                if (!present[b] || b == last) continue;
-                if (edges[b].empty()) { ok = false; break; }
-                std::uniform_int_distribution<size_t> dist(0, edges[b].size() - 1);
-                last_edge[b] = edges[b][dist(rng)];
-            }
-            if (!ok) continue;
-            // Verify arborescence rooted at `last`
-            bool acyclic = true;
-            for (int b = 0; b < 4; ++b) {
-                if (last_edge[b] < 0) continue;
-                int cur = b;
-                int steps = 0;
-                while (cur != last && last_edge[cur] >= 0 && steps < 5) {
-                    cur = last_edge[cur];
-                    ++steps;
+            bool ok = false;
+            for (int attempt = 0; attempt < 64 && !ok; ++attempt) {
+                std::array<int, 4> parent = {-1, -1, -1, -1};
+                bool valid = true;
+                for (int v = 0; v < 4; ++v) {
+                    if (v == end_v || adj[v].empty()) continue;
+                    std::uniform_int_distribution<size_t> d(0, adj[v].size() - 1);
+                    parent[v] = int(adj[v][d(rng)]);
                 }
-                if (cur != last) { acyclic = false; break; }
-            }
-            if (acyclic) { found = true; break; }
-        }
-        if (!found) {
-            std::shuffle(out.begin() + s, out.begin() + e, rng);
-            return;
-        }
-        std::array<std::vector<uint8_t>, 4> rem;
-        for (int b = 0; b < 4; ++b) {
-            rem[b] = edges[b];
-            if (last_edge[b] >= 0) {
-                auto it = std::find(rem[b].begin(), rem[b].end(), static_cast<uint8_t>(last_edge[b]));
-                if (it != rem[b].end()) rem[b].erase(it);
-                std::shuffle(rem[b].begin(), rem[b].end(), rng);
-                rem[b].push_back(static_cast<uint8_t>(last_edge[b]));
-            } else {
-                std::shuffle(rem[b].begin(), rem[b].end(), rng);
-            }
-        }
-        size_t idx[4] = {0, 0, 0, 0};
-        uint8_t cur = seq[s];
-        out[s] = cur;
-        size_t pos = s + 1;
-        while (idx[cur] < rem[cur].size() && pos < e) {
-            uint8_t nxt = rem[cur][idx[cur]++];
-            out[pos++] = nxt;
-            cur = nxt;
-        }
-        if (pos != e) {
-            // Fallback preserves exact base composition if degenerate
-            std::copy(seq.begin() + s, seq.begin() + e, out.begin() + s);
-            std::shuffle(out.begin() + s, out.begin() + e, rng);
-        }
-    };
+                for (int v = 0; v < 4 && valid; ++v) {
+                    if (v == end_v || adj[v].empty()) continue;
+                    int cur = v;
+                    for (int steps = 0; steps < 5; ++steps) {
+                        if (cur == end_v) break;
+                        cur = parent[cur];
+                        if (cur < 0) { valid = false; break; }
+                    }
+                    if (cur != end_v) valid = false;
+                }
+                if (!valid) continue;
 
-    for (size_t start = 0; start < n; start += win) {
-        size_t end = std::min(n, start + win);
-        size_t i = start;
-        while (i < end) {
-            if (seq[i] >= 4) { ++i; continue; }
-            size_t j = i;
-            while (j < end && seq[j] < 4) ++j;
-            shuffle_seg(i, j);
-            i = j;
+                std::array<std::vector<uint8_t>, 4> edges = adj;
+                for (int v = 0; v < 4; ++v) {
+                    if (edges[v].empty()) continue;
+                    if (v != end_v) {
+                        auto it = std::find(edges[v].begin(), edges[v].end(), static_cast<uint8_t>(parent[v]));
+                        if (it != edges[v].end()) {
+                            std::swap(*it, edges[v].back());
+                            std::shuffle(edges[v].begin(), edges[v].end() - 1, rng);
+                        }
+                    } else {
+                        std::shuffle(edges[v].begin(), edges[v].end(), rng);
+                    }
+                }
+                std::array<size_t, 4> head = {0, 0, 0, 0};
+                uint8_t cur = start_v;
+                out[seg_lo] = cur;
+                size_t written = 1;
+                while (head[cur] < edges[cur].size()) {
+                    cur = edges[cur][head[cur]++];
+                    out[seg_lo + written++] = cur;
+                }
+                if (written == m) ok = true;
+            }
+            if (!ok) std::shuffle(out.begin() + seg_lo, out.begin() + seg_hi, rng);
         }
     }
     return out;
 }
 
-
-// True iff any base of codon [pos, pos+3) lies inside a contiguous run of >= 4 non-ACGT bases (real scaffold gap).
-// Isolated 1-3 bp IUPAC ambiguity codes (R/Y/S/W/K/M/N) are treated as missing information (0.0 LLR), not stop codons.
 inline bool codon_hits_gap(const uint8_t* seq, size_t L, size_t pos) noexcept {
     if (pos + 3 > L) return true;
     for (size_t k = 0; k < 3; ++k) {

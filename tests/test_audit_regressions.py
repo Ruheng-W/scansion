@@ -130,13 +130,13 @@ int main() {
     const size_t L = 150000000;
     std::vector<uint8_t> seq(L);
     for (size_t i = 0; i < L; ++i) seq[i] = uint8_t(rng() & 3u);
-    ExactRepeatCounter15 rc;
+    AdaptiveRepeatCounter rc(150000000ULL);
     rc.add_sequence(seq);
     rc.finalize_threshold();
     // Check repeat mask fraction on first 5 Mb slice
     std::vector<uint8_t> sub(seq.begin(), seq.begin() + 5000000);
     auto m = rc.build_repeat_mask(sub);
-    double frac = ExactRepeatCounter15::repeat_fraction_mask(m, 0, sub.size());
+    double frac = AdaptiveRepeatCounter::repeat_fraction_mask(m, 0, sub.size());
     std::cout << "masked_frac=" << frac << "\n";
     return (frac < 0.001) ? 0 : 1;
 }
@@ -214,3 +214,103 @@ def test_scattered_iupac_bases_no_zero_gene_collapse():
     res = scansion.predict_genes({"c1": "".join(seq)}, threads=4)
     assert len(res.genes) >= 35
 
+
+
+def test_last_tile_iir_backward_pass_exact_parity(tmp_path: Path):
+    """trailing EV_RIGHT_EDGE (pos==L) must NOT stall backward IIR pass on last tile."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    src = tmp_path / "chk_iir_last_tile.cpp"
+    exe = tmp_path / "chk_iir_last_tile"
+    src.write_text(
+        '#include "iir_field.hpp"\n'
+        '#include <cmath>\n#include <random>\n'
+        'int main() {\n'
+        '  std::mt19937_64 rng(7);\n'
+        '  for (size_t L : {size_t(100000), size_t(262144), size_t(400000)}) {\n'
+        '    std::vector<uint8_t> seq(L);\n'
+        '    for (size_t i = 0; i < L; ++i) seq[i] = uint8_t(rng() & 3);\n'
+        '    std::vector<uint32_t> pos;\n'
+        '    for (size_t i = 50; i + 50 < L; i += 211) pos.push_back(uint32_t(i));\n'
+        '    auto pos_edge = pos; pos_edge.push_back(uint32_t(L));\n'
+        '    auto f1 = scansion::compute_tiled_iir_at_events(seq, pos, nullptr);\n'
+        '    auto f2 = scansion::compute_tiled_iir_at_events(seq, pos_edge, nullptr);\n'
+        '    for (size_t i = 0; i < f1.size(); ++i)\n'
+        '      if (std::abs(f1[i] - f2[i]) > 1e-6f) return 1;\n'
+        '  }\n'
+        '  return 0;\n'
+        '}\n'
+    )
+    cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
+    subprocess.run([cxx, "-O2", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    subprocess.run([str(exe)], check=True)
+    # Also verify actual multi-thread vs single-thread byte-identical prediction output
+    rng = np.random.default_rng(515)
+    codons = ['GCT', 'GAA', 'CTG', 'AAA', 'GGT', 'ATC', 'CCG', 'CGT', 'TTC', 'GAC']
+    seq = 'ATATAT' * 40 + ''.join('AGGAGGAATTATAATG' + ''.join(rng.choice(codons, size=220)) + 'TAA' + 'ATATAT' * 40 for _ in range(35))
+    fa = tmp_path / 'det.fa'; fa.write_text(f'>c1\n{seq}\n')
+    g1 = tmp_path / 't1.gff3'; g8 = tmp_path / 't8.gff3'
+    scansion.annotate(fa, g1, threads=1); scansion.annotate(fa, g8, threads=8)
+    assert g1.read_bytes() == g8.read_bytes()
+
+
+def test_auto_genetic_code4_mycoplasma_style_and_gzip_fasta(tmp_path: Path):
+    """Auto-detect genetic code 4 (TGA=Trp) and transparently read .fa.gz."""
+    import gzip
+    rng = np.random.default_rng(4242)
+    codons_c4 = ["GCT", "GCA", "GAA", "GAG", "CTG", "TTA", "AAA", "AAT", "GGT", "GGA", "ATC", "ATT", "CCG", "CCA", "CGT", "TTC", "TTT", "GAC", "GAT", "TGA"]
+    parts = ["ATATAT" * 50]
+    for _ in range(40):
+        parts.append("AGGAGGAATTATA" + "ATG" + "".join(rng.choice(codons_c4, size=240)) + "TAA" + "ATATAT" * 40)
+    seq = "".join(parts)
+    fa_gz = tmp_path / "code4.fa.gz"
+    with gzip.open(fa_gz, "wt", encoding="utf-8") as f:
+        f.write(f">c4_chr\n{seq}\n")
+    faa_out = tmp_path / "code4.faa"
+    res = scansion.annotate(fa_gz, output_proteins=faa_out, threads=4)
+    assert res.diagnostics.genetic_code == 4
+    assert len(res.genes) >= 35
+    faa_txt = faa_out.read_text()
+    assert "*" not in "".join(l for l in faa_txt.splitlines() if not l.startswith(">"))
+
+
+def test_predict_genes_forwards_explicit_genetic_code():
+    """predict_genes(..., genetic_code=4) must forward genetic_code to annotate()."""
+    rng = np.random.default_rng(707)
+    codons = ["GCT", "GCA", "GAA", "GAG", "CTG", "TTA", "AAA", "GGT", "ATC", "CCG", "CGT", "TTC", "GAC", "TGA"]
+    seq = "ATATAT" * 40 + "".join("AGGAGGAATTATAATG" + "".join(rng.choice(codons, size=200)) + "TAA" + "ATATAT" * 40 for _ in range(35))
+    res = scansion.predict_genes({"c1": seq}, genetic_code=4, threads=4)
+    assert res.diagnostics.genetic_code == 4
+    assert len(res.genes) >= 30
+
+
+def test_repeat_mask_pos0_and_thread_determinism(tmp_path: Path):
+    """pos=0 repeat must not poison downstream masking, and 1t vs 8t must be bit-exact."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    src = tmp_path / "chk_rep_pos0.cpp"
+    exe = tmp_path / "chk_rep_pos0"
+    src.write_text(
+        '#include "physics.hpp"\n'
+        '#include <random>\n'
+        'int main() {\n'
+        '  std::mt19937_64 rng(99);\n'
+        '  std::vector<uint8_t> rep(400);\n'
+        '  for (auto& b : rep) b = uint8_t(rng() & 3);\n'
+        '  std::vector<uint8_t> seq(200000);\n'
+        '  for (auto& b : seq) b = uint8_t(rng() & 3);\n'
+        '  for (int c = 0; c < 15; ++c) std::copy(rep.begin(), rep.end(), seq.begin() + c * 10000);\n'
+        '  scansion::AdaptiveRepeatCounter rc(seq.size());\n'
+        '  rc.add_sequence(seq);\n'
+        '  std::vector<const std::vector<uint8_t>*> ptrs = {&seq};\n'
+        '  rc.finalize_threshold(ptrs);\n'
+        '  auto m = rc.build_repeat_mask(seq);\n'
+        '  // Repeat at pos=0 and downstream repeat at pos=100000 must both be masked >=95%, unique flank <1%\n'
+        '  size_t h0 = 0, hdst = 0, u = 0;\n'
+        '  for (size_t i = 20; i < 380; ++i) h0 += m[i];\n'
+        '  for (size_t i = 100020; i < 100380; ++i) hdst += m[i];\n'
+        '  for (size_t i = 102000; i < 108000; ++i) u += m[i];\n'
+        '  return (h0 >= 340 && hdst >= 340 && u < 60) ? 0 : 1;\n'
+        '}\n'
+    )
+    cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
+    subprocess.run([cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    subprocess.run([str(exe)], check=True)

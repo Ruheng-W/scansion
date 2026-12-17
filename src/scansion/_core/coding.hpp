@@ -31,9 +31,10 @@ struct BackgroundModel {
     // Exact Perron-Frobenius stop-free codon survival eigenvalue rho(g) for Stage-0 ORF threshold!
     std::vector<double> orf_rho;
 
-    void fit(const std::vector<std::vector<uint8_t>>& seqs,
+    void fit(const std::vector<const std::vector<uint8_t>*>& seqs,
              const std::vector<LocalGCField>& gc_fields,
-             int nb) {
+             int nb,
+             const GeneticCode& gcode = GeneticCode::from_table(1)) {
         n_bins = std::max(1, nb);
         p0.assign(n_bins, {0.25, 0.25, 0.25, 0.25});
         p1.assign(n_bins, {});
@@ -44,7 +45,7 @@ struct BackgroundModel {
                 for (int b = 0; b < 4; ++b) c1[g][a][b] = 1.0;
 
         for (size_t s = 0; s < seqs.size(); ++s) {
-            const auto& seq = seqs[s];
+            const auto& seq = *seqs[s];
             const auto& gb = gc_fields[s].gc_bin;
             const size_t L = seq.size();
             for (size_t i = 0; i < L; ++i) {
@@ -79,7 +80,7 @@ struct BackgroundModel {
                     int b0 = (c >> 4) & 3, b1 = (c >> 2) & 3, b2 = c & 3;
                     double pc = p1[g][prev][b0] * p1[g][b0][b1] * p1[g][b1][b2];
                     codon_p0[g][prev][c] = pc;
-                    if (!is_stop_idx(c)) surv += pc;
+                    if (!is_stop_idx(c, gcode)) surv += pc;
                 }
                 sense_surv_p0[g][prev] = std::max(1e-6, surv);
             }
@@ -87,7 +88,7 @@ struct BackgroundModel {
             double M[4][4] = {};
             for (int prev = 0; prev < 4; ++prev) {
                 for (int c = 0; c < 64; ++c) {
-                    if (is_stop_idx(c)) continue;
+                    if (is_stop_idx(c, gcode)) continue;
                     int b2 = c & 3;
                     M[prev][b2] += codon_p0[g][prev][c];
                 }
@@ -111,21 +112,22 @@ struct BackgroundModel {
 
     // Re-fit BackgroundModel strictly on NON-CODING bases (where coding_mask[s][i] == 0)!
     // Eliminates 86%-coding contamination on compact genomes (dense genomes, compact genomes, S. pombe)!
-    void fit_noncoding(const std::vector<std::vector<uint8_t>>& seqs,
+    void fit_noncoding(const std::vector<const std::vector<uint8_t>*>& seqs,
                        const std::vector<LocalGCField>& gc_fields,
-                       const std::vector<std::vector<uint8_t>>& coding_mask,
-                       int nb) {
+                       const std::vector<std::vector<uint64_t>>& coding_bits,
+                       int nb,
+                       const GeneticCode& gcode = GeneticCode::from_table(1)) {
         size_t nc_tot = 0, all_tot = 0;
         for (size_t s = 0; s < seqs.size(); ++s) {
-            for (size_t i = 0; i < seqs[s].size(); ++i) {
-                if (seqs[s][i] < 4) {
+            for (size_t i = 0; i < seqs[s]->size(); ++i) {
+                if ((*seqs[s])[i] < 4) {
                     ++all_tot;
-                    if (!coding_mask[s][i]) ++nc_tot;
+                    if (!((coding_bits[s][i >> 6] >> (i & 63)) & 1ULL)) ++nc_tot;
                 }
             }
         }
         // Smooth pseudocount fallback: if non-coding count is tiny, counts smoothly shrink toward uniform/whole-genome prior
-        if (nc_tot < 100) { fit(seqs, gc_fields, nb); return; }
+        if (nc_tot < 100) { fit(seqs, gc_fields, nb, gcode); return; }
         n_bins = std::max(1, nb);
         p0.assign(n_bins, {0.25, 0.25, 0.25, 0.25});
         p1.assign(n_bins, {});
@@ -136,18 +138,19 @@ struct BackgroundModel {
                 for (int b = 0; b < 4; ++b) c1[g][a][b] = 1.0;
 
         for (size_t s = 0; s < seqs.size(); ++s) {
-            const auto& seq = seqs[s];
+            const auto& seq = *seqs[s];
             const auto& gb = gc_fields[s].gc_bin;
-            const auto& cm = coding_mask[s];
+            const auto& cm = coding_bits[s];
+            auto is_cm = [&](size_t idx) -> bool { return ((cm[idx >> 6] >> (idx & 63)) & 1ULL) != 0; };
             const size_t L = seq.size();
             for (size_t i = 0; i < L; ++i) {
-                if (cm[i]) continue;
+                if (is_cm(i)) continue;
                 uint8_t b = seq[i];
                 if (b >= 4) continue;
                 int g = std::min<int>(gb[i], n_bins - 1);
                 c0[g][b] += 1.0;
                 c0[g][3 - b] += 1.0;
-                if (i > 0 && !cm[i - 1] && seq[i - 1] < 4) {
+                if (i > 0 && !is_cm(i - 1) && seq[i - 1] < 4) {
                     uint8_t prev = seq[i - 1];
                     c1[g][prev][b] += 1.0;
                     c1[g][3 - b][3 - prev] += 1.0;
@@ -170,14 +173,14 @@ struct BackgroundModel {
                     int b0 = (c >> 4) & 3, b1 = (c >> 2) & 3, b2 = c & 3;
                     double pc = p1[g][prev][b0] * p1[g][b0][b1] * p1[g][b1][b2];
                     codon_p0[g][prev][c] = pc;
-                    if (!is_stop_idx(c)) surv += pc;
+                    if (!is_stop_idx(c, gcode)) surv += pc;
                 }
                 sense_surv_p0[g][prev] = std::max(1e-6, surv);
             }
             double M[4][4] = {};
             for (int prev = 0; prev < 4; ++prev)
                 for (int c = 0; c < 64; ++c)
-                    if (!is_stop_idx(c)) M[prev][c & 3] += codon_p0[g][prev][c];
+                    if (!is_stop_idx(c, gcode)) M[prev][c & 3] += codon_p0[g][prev][c];
             double v[4] = {0.25, 0.25, 0.25, 0.25}, rho = 0.95;
             for (int it = 0; it < 30; ++it) {
                 double nv[4] = {0, 0, 0, 0};
@@ -233,12 +236,12 @@ struct CodingModel {
     }
 
     // Accumulate weighted sense-codon observations from a coding segment [s, e) (already in frame, (e-s)%3==0)
-    void add_coding_segment(const uint8_t* seq, const uint8_t* gc_bin, size_t s, size_t e, double weight) {
+    void add_coding_segment(const uint8_t* seq, const uint8_t* gc_bin, size_t s, size_t e, double weight, const GeneticCode& gcode = GeneticCode::from_table(1)) {
         if (weight <= 0.0 || e < s + 3) return;
         int prev_c = -1;
         for (size_t p = s; p + 3 <= e; p += 3) {
             int c = codon_idx(seq, p);
-            if (c < 0 || is_stop_idx(c)) { prev_c = -1; continue; }
+            if (c < 0 || is_stop_idx(c, gcode)) { prev_c = -1; continue; }
             int g = std::min<int>(gc_bin[p], n_bins - 1);
             codon_cnt[g][c] += weight;
             total_weighted_codons += weight;
@@ -256,8 +259,8 @@ struct CodingModel {
 
     // Finalize hierarchical Dirichlet/CTW interpolated stop-free sense-codon log-probabilities!
     // Automatically shrinks dicodon -> codon -> frame-1st-order -> pooled-global -> uniform when data is scarce.
-    void finalize(const BackgroundModel& bg) {
-        log_p_cds.assign(n_bins, std::vector<float>(64 * 64, -std::log(61.0f)));
+    void finalize(const BackgroundModel& bg, const GeneticCode& gcode = GeneticCode::from_table(1)) {
+        log_p_cds.assign(n_bins, std::vector<float>(64 * 64, -std::log(float(gcode.n_sense))));
         log_p0_sense.resize(n_bins);
         neg_log_surv.resize(n_bins);
 
@@ -266,7 +269,7 @@ struct CodingModel {
                 double surv = bg.sense_surv_p0[g][prev];
                 neg_log_surv[g][prev] = float(-std::log(surv));
                 for (int c = 0; c < 64; ++c) {
-                    if (is_stop_idx(c)) log_p0_sense[g][prev][c] = -30.0f;
+                    if (is_stop_idx(c, gcode)) log_p0_sense[g][prev][c] = -30.0f;
                     else log_p0_sense[g][prev][c] = float(std::log(std::max(1e-12, bg.codon_p0[g][prev][c] / surv)));
                 }
             }
@@ -278,11 +281,11 @@ struct CodingModel {
         double pool_tot = 0.0;
         for (int g = 0; g < n_bins; ++g) {
             for (int c = 0; c < 64; ++c) {
-                if (is_stop_idx(c)) continue;
+                if (is_stop_idx(c, gcode)) continue;
                 pool_c[c] += codon_cnt[g][c];
                 pool_tot += codon_cnt[g][c];
                 for (int pc = 0; pc < 64; ++pc) {
-                    if (!is_stop_idx(pc)) pool_dc[pc * 64 + c] += dicodon_cnt[g][pc * 64 + c];
+                    if (!is_stop_idx(pc, gcode)) pool_dc[pc * 64 + c] += dicodon_cnt[g][pc * 64 + c];
                 }
             }
         }
@@ -291,45 +294,45 @@ struct CodingModel {
         // Global pooled codon prob (KT 0.5 smoothing)
         std::array<double, 64> p_pool_c{};
         for (int c = 0; c < 64; ++c) {
-            p_pool_c[c] = is_stop_idx(c) ? 0.0 : (pool_c[c] + 0.5) / (pool_tot + 30.5);
+            p_pool_c[c] = is_stop_idx(c, gcode) ? 0.0 : (pool_c[c] + 0.5) / (pool_tot + (0.5 * double(gcode.n_sense)));
         }
 
-        // Global pooled dicodon prob (interpolated toward p_pool_c with KT/Dirichlet concentration = 30.5)
+        // Global pooled dicodon prob (interpolated toward p_pool_c with KT/Dirichlet concentration = (0.5 * double(gcode.n_sense)))
         std::vector<double> p_pool_dc(64 * 64, 0.0);
         for (int pc = 0; pc < 64; ++pc) {
-            if (is_stop_idx(pc)) continue;
+            if (is_stop_idx(pc, gcode)) continue;
             double row_sum = 0.0;
-            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c)) row_sum += pool_dc[pc * 64 + c];
-            constexpr double alpha_dc = 30.5;
+            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c, gcode)) row_sum += pool_dc[pc * 64 + c];
+            const double alpha_dc = 0.5 * double(gcode.n_sense);
             for (int c = 0; c < 64; ++c) {
-                if (is_stop_idx(c)) continue;
+                if (is_stop_idx(c, gcode)) continue;
                 p_pool_dc[pc * 64 + c] = (pool_dc[pc * 64 + c] + alpha_dc * p_pool_c[c]) / (row_sum + alpha_dc);
             }
         }
 
         for (int g = 0; g < n_bins; ++g) {
             double g_tot = 0.0;
-            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c)) g_tot += codon_cnt[g][c];
+            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c, gcode)) g_tot += codon_cnt[g][c];
 
             // Level 1: GC-bin codon probability shrunk toward global pooled codon prob
-            // (using universal KT concentration = N_SENSE / 2 = 30.5)
+            // (using universal KT concentration = N_SENSE / 2 = (0.5 * double(gcode.n_sense)))
             std::array<double, 64> p_gc_c{};
-            constexpr double alpha_c = 30.5;
+            const double alpha_c = 0.5 * double(gcode.n_sense);
             for (int c = 0; c < 64; ++c) {
-                if (is_stop_idx(c)) continue;
+                if (is_stop_idx(c, gcode)) continue;
                 p_gc_c[c] = (codon_cnt[g][c] + alpha_c * p_pool_c[c]) / (g_tot + alpha_c);
             }
 
             // Level 2: GC-bin dicodon probability shrunk toward mixture of (p_gc_c, p_pool_dc)
             // Automatically reduces to 3-mer codon model on small contigs and full 6-mer dicodon on large genomes!
-            constexpr double alpha_bin_dc = 30.5;
+            const double alpha_bin_dc = 0.5 * double(gcode.n_sense);
             for (int pc = 0; pc < 64; ++pc) {
-                if (is_stop_idx(pc)) continue;
+                if (is_stop_idx(pc, gcode)) continue;
                 double row_sum = 0.0;
-                for (int c = 0; c < 64; ++c) if (!is_stop_idx(c)) row_sum += dicodon_cnt[g][pc * 64 + c];
+                for (int c = 0; c < 64; ++c) if (!is_stop_idx(c, gcode)) row_sum += dicodon_cnt[g][pc * 64 + c];
                 // Blend prior: 0.5 * p_gc_c + 0.5 * p_pool_dc (shares dicodon signal across GC strata!)
                 for (int c = 0; c < 64; ++c) {
-                    if (is_stop_idx(c)) {
+                    if (is_stop_idx(c, gcode)) {
                         log_p_cds[g][pc * 64 + c] = -30.0f;
                         continue;
                     }
@@ -381,7 +384,8 @@ struct CodingModel {
         const BackgroundModel& bg,
         const std::vector<float>& tandem_logp,
         const std::array<std::vector<float>, 3>* prot_ll = nullptr,
-        const std::vector<uint8_t>* dispersed_rep_mask = nullptr
+        const std::vector<uint8_t>* dispersed_rep_mask = nullptr,
+        const GeneticCode& gcode = GeneticCode::from_table(1)
     ) const {
         const size_t L = seq.size();
         FramePrefixSums out;
@@ -426,7 +430,7 @@ struct CodingModel {
                     out.stops[f][k + 1] = st_cnt;
                     continue;
                 }
-                if (is_stop_idx(c)) {
+                if (is_stop_idx(c, gcode)) {
                     ++st_cnt;
                     prev_c = -1;
                     out.pref[f][k + 1] = acc;
@@ -459,10 +463,9 @@ struct CodingModel {
                             // Exact log P_loc(c) / P_bin(c) for 3 bases + exact local stop-survival shift!
                             double tilt = double(n_gc) * std::log(g_loc / g_bin) + double(3 - n_gc) * std::log((1.0 - g_loc) / (1.0 - g_bin));
                             // Adjust stop survival for exact local GC: p_stop(g) = (1-g)/2 * ((1-g)^2/4 * 2 + g*(1-g)/4)
-                            auto loc_surv = [](double gv) {
-                                double a = (1.0 - gv) * 0.5, gg = gv * 0.5;
-                                double ps = a * (a * a + a * gg + gg * a); // TAA + TAG + TGA
-                                return std::clamp(1.0 - ps, 0.75, 0.995);
+                            auto loc_surv = [&](double gv) {
+                                double ps = gcode.local_stop_prob(gv);
+                                return std::clamp(1.0 - ps, 0.75, 0.998);
                             };
                             double s_loc = loc_surv(g_loc), s_bin = loc_surv(g_bin);
                             // Update both stop-survival and sense-codon background identically!

@@ -22,9 +22,14 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
             uname = cur_name + "_dup" + std::to_string(dup_idx++);
         }
         seen_names.insert(uname);
+        if (cur_seq.size() > 4294966272ULL) {
+            throw std::runtime_error("Contig '" + uname + "' exceeds 4.29 Gb (uint32_t coordinate limit): " + std::to_string(cur_seq.size()) + " bp");
+        }
         ContigInput c;
         c.name = uname;
         c.seq = encode_seq(cur_seq);
+        cur_seq.clear();
+        cur_seq.shrink_to_fit();
         out.push_back(std::move(c));
     };
     while (std::getline(in, line)) {
@@ -60,11 +65,20 @@ static void load_rna_evidence(const std::string& path, std::vector<ContigInput>&
         while (std::getline(in, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream iss(line);
-            std::string chrom, strand;
+            std::string chrom, col3;
             int64_t s1 = 0, e1 = 0;
             float cnt = 2.0f;
-            if (!(iss >> chrom >> s1 >> e1 >> strand)) continue;
-            iss >> cnt;
+            if (!(iss >> chrom >> s1 >> e1 >> col3)) continue;
+            std::string strand = col3;
+            if (col3 == "1" || col3 == "2") {
+                // STAR SJ.out.tab format: chrom, s1, e1, strand(1=+,2=-), motif, annot, uniq, multi, overhang
+                strand = (col3 == "1") ? "+" : "-";
+                int motif = 0, annot = 0;
+                float u_cnt = 0.0f, m_cnt = 0.0f;
+                if (iss >> motif >> annot >> u_cnt >> m_cnt) cnt = std::max(0.5f, u_cnt + 0.5f * m_cnt);
+            } else {
+                iss >> cnt;
+            }
             auto it = idx.find(chrom);
             if (it == idx.end()) continue;
             size_t ci = it->second;
@@ -141,14 +155,14 @@ static void load_rna_evidence(const std::string& path, std::vector<ContigInput>&
             size_t L = contigs[ci].seq.size();
             std::sort(exs.begin(), exs.end(), [](const ExonRec& a, const ExonRec& b) { return a.s < b.s; });
             auto& ev = (st == '+') ? contigs[ci].ev_plus : contigs[ci].ev_minus;
-            if (ev.rna_cov.empty()) ev.rna_cov.assign(L, 0.0f);
             for (const auto& ex : exs) {
                 if (st == '+') {
-                    for (uint32_t x = ex.s; x < std::min<uint32_t>(ex.e, uint32_t(L)); ++x) ev.rna_cov[x] += cov;
+                    uint32_t hi = std::min<uint32_t>(ex.e, uint32_t(L));
+                    if (hi > ex.s) ev.rna_exons.push_back({ex.s, hi, cov});
                 } else {
                     uint32_t rs = uint32_t(L - std::min<uint32_t>(ex.e, uint32_t(L)));
                     uint32_t re = uint32_t(L - std::min<uint32_t>(ex.s, uint32_t(L)));
-                    for (uint32_t x = rs; x < re; ++x) ev.rna_cov[x] += cov;
+                    if (re > rs) ev.rna_exons.push_back({rs, re, cov});
                 }
             }
             for (size_t k = 0; k + 1 < exs.size(); ++k) {
@@ -268,11 +282,11 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
             if (line.empty() || line[0] == '#') continue;
             std::istringstream iss(line);
             std::string col0, col1;
-            float pident = 0.0f, evalue = 1.0f, bitscore = 0.0f;
+            double pident = 0.0, evalue = 1.0, bitscore = 0.0;
             int alen = 0, mism = 0, gap = 0;
             int64_t q0 = 0, q1 = 0, s0 = 0, s1 = 0;
             if (!(iss >> col0 >> col1 >> pident >> alen >> mism >> gap >> q0 >> q1 >> s0 >> s1 >> evalue >> bitscore)) continue;
-            if (evalue > 1e-4f || alen < 10) continue;
+            if (evalue > 1e-4 || alen < 10) continue;
 
             // Auto-detect column orientation (tblastn: col1 is contig; blastx/PARALLAX: col0 is contig!)
             size_t ci = 0;
@@ -297,7 +311,7 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
             int64_t e = is_m ? (L - ge + 1) : ge;
             if (s < 0 || e > L || e <= s + 3) continue;
 
-            float p_id = std::clamp(pident / 100.0f, 0.25f, 0.96f);
+            float p_id = std::clamp(float(pident / 100.0), 0.25f, 0.96f);
             float mi_nats = p_id * std::log(p_id / 0.05f) + (1.0f - p_id) * std::log((1.0f - p_id) / 0.95f);
             float per_cod = std::clamp(0.65f * mi_nats, 0.2f, 1.8f);
             auto& ev = is_m ? contigs[ci].ev_minus : contigs[ci].ev_plus;
@@ -307,13 +321,12 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
             grouped[gkey].push_back({uint32_t(s), uint32_t(e), int(std::min(ps, pe)), int(std::max(ps, pe)), p_id, per_cod});
             group_meta[gkey] = {ci, is_m};
         }
-        std::vector<std::vector<uint8_t>> rc_cache(contigs.size());
         for (auto& [gkey, hsps] : grouped) {
             if (hsps.size() < 2) continue;
             auto [ci, is_m] = group_meta[gkey];
-            size_t L = contigs[ci].seq.size();
-            if (is_m && rc_cache[ci].empty()) rc_cache[ci] = revcomp_seq(contigs[ci].seq);
-            const auto& seq = is_m ? rc_cache[ci] : contigs[ci].seq;
+            const auto& fwd = contigs[ci].seq;
+            size_t L = fwd.size();
+            auto base_at = [&](size_t p) -> uint8_t { return is_m ? comp_base(fwd[L - 1 - p]) : fwd[p]; };
             auto& ev = is_m ? contigs[ci].ev_minus : contigs[ci].ev_plus;
             std::sort(hsps.begin(), hsps.end(), [](const Hsp& a, const Hsp& b) { return a.s < b.s; });
             for (size_t k = 0; k + 1 < hsps.size(); ++k) {
@@ -321,24 +334,28 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
                 const auto& h2 = hsps[k + 1];
                 if (h2.s <= h1.e + 20 || h2.s > h1.e + 300000) continue;
                 if (h2.qs + 15 < h1.qe || h2.qs > h1.qe + 25) continue;
-                int best_d = -1, best_a = -1, best_ph = 0;
+                int64_t best_d = -1, best_a = -1;
+                int best_ph = 0;
                 float best_sc = -1e9f;
                 int f1 = int(h1.s % 3), f2 = int(h2.s % 3);
                 for (int dd = -12; dd <= 12; ++dd) {
                     int64_t dp = int64_t(h1.e) + dd;
-                    if (dp < 3 || dp + 4 >= int64_t(L)) continue;
-                    bool is_gt = (seq[dp] == 2 && seq[dp + 1] == 3);
-                    bool is_gc = (seq[dp] == 2 && seq[dp + 1] == 1);
+                    if (dp < 3 || dp + 6 >= int64_t(L)) continue;
+                    uint8_t b0 = base_at(size_t(dp)), b1 = base_at(size_t(dp + 1));
+                    bool is_gt = (b0 == 2 && b1 == 3);
+                    bool is_gc = (b0 == 2 && b1 == 1);
                     if (!is_gt && !is_gc) continue;
+                    uint8_t dwin[9];
+                    for (int u = 0; u < 9; ++u) dwin[u] = base_at(size_t(dp - 3 + u));
+                    float u1a = u1_duplex_affinity(dwin, 9, 3);
                     int ph = intron_phase_at_donor(size_t(dp), f1);
                     for (int da = -12; da <= 12; ++da) {
                         int64_t ap = int64_t(h2.s) - 2 + da;
                         if (ap <= dp + 20 || ap + 4 >= int64_t(L)) continue;
-                        if (seq[ap] != 0 || seq[ap + 1] != 2) continue;
+                        if (base_at(size_t(ap)) != 0 || base_at(size_t(ap + 1)) != 2) continue;
                         if (exon_frame_after_intron(size_t(ap + 2), ph) != f2) continue;
-                        float sc = (is_gt ? 2.0f : 0.0f) - 0.25f * float(std::abs(dd) + std::abs(da))
-                                 + 0.4f * u1_duplex_affinity(seq.data(), L, size_t(dp));
-                        if (sc > best_sc) { best_sc = sc; best_d = int(dp); best_a = int(ap); best_ph = ph; }
+                        float sc = (is_gt ? 2.0f : 0.0f) - 0.25f * float(std::abs(dd) + std::abs(da)) + 0.4f * u1a;
+                        if (sc > best_sc) { best_sc = sc; best_d = dp; best_a = ap; best_ph = ph; }
                     }
                 }
                 if (best_d >= 0) {
@@ -351,11 +368,12 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
     }
 }
 
-static void write_gff3(const std::string& path, const std::vector<PredictedGene>& genes) {
+static void write_gff3(const std::string& path, const std::vector<PredictedGene>& genes, int gcode_id = 1) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error("Cannot open output GFF3: " + path);
     out << "##gff-version 3\n";
     out << "# SCANSION zero-retrain gene predictions\n";
+    out << "##scansion-genetic-code " << gcode_id << "\n";
     for (size_t i = 0; i < genes.size(); ++i) {
         const auto& g = genes[i];
         if (g.exons.empty()) continue;
@@ -410,7 +428,15 @@ int main(int argc, char** argv) {
             else if (a == "--fdr" && i + 1 < argc) cfg.fdr_q = std::stod(argv[++i]);
             else if (a == "-t" && i + 1 < argc) cfg.threads = std::stoi(argv[++i]);
             else if (a == "--no-partial") cfg.allow_partial = false;
-            else if (a == "-v") cfg.verbose = true;
+            else if (a == "--gcode" && i + 1 < argc) {
+                std::string gv = argv[++i];
+                if (gv == "auto") cfg.gcode_table = 0;
+                else if (gv == "1" || gv == "4" || gv == "6" || gv == "11") cfg.gcode_table = std::stoi(gv);
+                else {
+                    std::cerr << "Invalid --gcode value (supported: auto, 1, 4, 6, 11): " << gv << "\n";
+                    return 2;
+                }
+            }
             else {
                 std::cerr << "Unknown or incomplete argument: " << a << "\n";
                 return 2;
@@ -430,12 +456,13 @@ int main(int argc, char** argv) {
         if (!prot_path.empty()) load_protein_evidence(prot_path, contigs);
 
         auto res = run_scansion(contigs, cfg);
-        write_gff3(out_path, res.genes);
+        write_gff3(out_path, res.genes, res.diag.genetic_code);
 
         const auto& d = res.diag;
         std::cerr << "[SCANSION] bp=" << d.total_bp
                   << " GC=" << std::fixed << std::setprecision(1) << (100.0 * d.mean_gc) << "%"
                   << " bins=" << d.gc_bins
+                  << " gcode=" << d.genetic_code
                   << " splice=" << (d.splicing_enabled ? "ON" : "OFF")
                   << " rbs=" << (d.rbs_enabled ? "ON" : "OFF")
                   << " ov=" << (d.operon_overlap_enabled ? "ON" : "OFF")
@@ -454,6 +481,7 @@ int main(int argc, char** argv) {
                << "  \"total_bp\": " << d.total_bp << ",\n"
                << "  \"mean_gc\": " << d.mean_gc << ",\n"
                << "  \"gc_bins\": " << d.gc_bins << ",\n"
+               << "  \"genetic_code\": " << d.genetic_code << ",\n"
                << "  \"splicing_enabled\": " << (d.splicing_enabled ? "true" : "false") << ",\n"
                << "  \"rbs_enabled\": " << (d.rbs_enabled ? "true" : "false") << ",\n"
                << "  \"operon_overlap_enabled\": " << (d.operon_overlap_enabled ? "true" : "false") << ",\n"

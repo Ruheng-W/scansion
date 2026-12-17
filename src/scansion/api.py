@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -40,6 +41,7 @@ class AnnotationDiagnostics:
     total_bp: int = 0
     mean_gc: float = 0.0
     gc_bins: int = 1
+    genetic_code: int = 1
     splicing_enabled: bool = False
     rbs_enabled: bool = False
     operon_overlap_enabled: bool = False
@@ -125,6 +127,7 @@ def annotate(
     fdr: float = 0.05,
     threads: int = 0,
     allow_partial: bool = True,
+    genetic_code: str | int = "auto",
 ) -> AnnotationResult:
     """Annotate eukaryotic or prokaryotic genes from raw genomic FASTA (zero retraining).
 
@@ -144,12 +147,19 @@ def annotate(
         gff_out.parent.mkdir(parents=True, exist_ok=True)
         diag_path = td_path / "diag.json"
 
+        in_fa = genome_path
+        if str(in_fa).endswith(".gz"):
+            decomp = td_path / "genome_unpacked.fa"
+            with gzip.open(in_fa, "rb") as fin, open(decomp, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            in_fa = decomp
         cmd = [
             str(core_bin),
-            "-i", str(genome_path),
+            "-i", str(in_fa),
             "-o", str(gff_out),
             "--diag", str(diag_path),
             "--fdr", str(fdr),
+            "--gcode", str(genetic_code),
         ]
         if rna is not None:
             cmd += ["--rna", str(rna)]
@@ -171,7 +181,7 @@ def annotate(
         if output_gtf is not None:
             write_gtf(genes, output_gtf)
         if output_proteins is not None:
-            write_proteins_fasta(genes, genome_path, output_proteins)
+            write_proteins_fasta(genes, genome_path, output_proteins, genetic_code=diag.genetic_code)
 
         return AnnotationResult(
             genes=genes,
@@ -186,6 +196,7 @@ def predict_genes(
     fdr: float = 0.05,
     threads: int = 0,
     allow_partial: bool = True,
+    genetic_code: str | int = "auto",
 ) -> AnnotationResult:
     """In-memory convenience wrapper accepting `{contig_name: dna_string}`."""
     with tempfile.TemporaryDirectory(prefix="scansion_mem_") as td:
@@ -195,4 +206,4 @@ def predict_genes(
                 fh.write(f">{name}\n")
                 for i in range(0, len(seq), 80):
                     fh.write(seq[i : i + 80] + "\n")
-        return annotate(fa, fdr=fdr, threads=threads, allow_partial=allow_partial)
+        return annotate(fa, fdr=fdr, threads=threads, allow_partial=allow_partial, genetic_code=genetic_code)
