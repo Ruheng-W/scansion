@@ -2,7 +2,7 @@
 
 [![Paper](https://img.shields.io/badge/Paper-SCANSION.pdf-b31b1b.svg)](https://github.com/openevidence/scansion/blob/main/paper/SCANSION.pdf)
 
-https://github.com/user-attachments/assets/f36435a8-17f2-445b-a9f9-dca5d7b4a711
+https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
