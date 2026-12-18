@@ -2,6 +2,14 @@
 
 All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
 
+## v1.3.0 (2026-12-17)
+
+- Improved 31 of 34 *ab initio* metrics over v1.2.0: all 14 standard eukaryotic assemblies + whole *A. thaliana* (`35.3 -> 51.2` gene F1), all 7/7 prokaryotes (`70.3–91.2` gene F1), all 4/4 bacterial+plasmid genomes (`+6.9` to `+13.9 pp` plasmid CDS), and *O. trifallax* (`9.1 -> 49.5` exon / `0.0 -> 60.2` intron F1).
+- Strand-symmetric 5th-order interpolated Markov null, bidirectional 3-state non-coding HMM (`IG/HGC/CGI`), and 2-component 5th-order dicodon coding mixture.
+- Exact stop-bounded semi-Markov active exon-start DP (removing `score_micro_exon`), factored Plackett–Luce `StartChoiceModel`, weighted clamp-consistent Kraft partition bisection, and size-independent `sample_blocks_proportional`.
+- `write_gtf()` now emits matching `exon` rows before every `CDS` row for downstream mapper/assembler interoperability (`VERNIER`, `WEFT`).
+- Full 3.1 Gb GRCh38 (16t): `14.20 GB` RAM, `8.2 min`, `14,822` genes. Standard null suite `0/24` (extended `3/86 >= 24 Mb` vs `5/85` in v1.2.0).
+
 ## v1.2.0 — 2026-12-17
 
 Production-scale and genetic-code release.

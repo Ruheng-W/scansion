@@ -30,10 +30,11 @@ def _raw_physics_channels_np(seq_encoded: np.ndarray, rna_cov: Optional[np.ndarr
     u = np.zeros((L, IIR_CH), dtype=np.float32)
     valid = seq_encoded < 4
     u[valid, 0] = ((seq_encoded[valid] == 1) | (seq_encoded[valid] == 2)).astype(np.float32)
-    u[valid, 1] = np.where(seq_encoded[valid] == 0, 1.0, np.where(seq_encoded[valid] == 3, -1.0, 0.0)).astype(np.float32)
-    u[valid, 2] = np.where((seq_encoded[valid] == 0) | (seq_encoded[valid] == 2), 1.0, -1.0).astype(np.float32)
-    u[valid, 3] = ((seq_encoded[valid] == 1) | (seq_encoded[valid] == 3)).astype(np.float32)
+    u[valid, 1] = np.where(seq_encoded[valid] == 2, 1.0, np.where(seq_encoded[valid] == 1, -1.0, 0.0)).astype(np.float32)
+    u[valid, 2] = np.where(seq_encoded[valid] == 0, 1.0, np.where(seq_encoded[valid] == 3, -1.0, 0.0)).astype(np.float32)
     if L > 1:
+        yy = ((seq_encoded[:-1] == 1) | (seq_encoded[:-1] == 3)) & ((seq_encoded[1:] == 1) | (seq_encoded[1:] == 3))
+        u[:-1, 3] = yy.astype(np.float32)
         cpg = (seq_encoded[:-1] == 1) & (seq_encoded[1:] == 2)
         u[:-1, 4] = cpg.astype(np.float32)
     if rna_cov is not None and rna_cov.shape[0] == L:

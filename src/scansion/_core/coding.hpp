@@ -2,6 +2,7 @@
 #include "dna.hpp"
 #include "physics.hpp"
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,262 @@ struct BackgroundModel {
     std::vector<std::array<double, 4>> sense_surv_p0; // sum_{c in S} P_0(c | prev_base, g)
     // Exact Perron-Frobenius stop-free codon survival eigenvalue rho(g) for Stage-0 ORF threshold!
     std::vector<double> orf_rho;
+    // Exact -log P_0(AG | g) per GC bin
+    std::vector<double> neg_log_p0_ag;
+    // Matched 5th-order (3/4/5) codon null P_0(c | prev_c, g) and sense survival
+    std::vector<std::vector<float>> codon_p0_5_raw; // raw unblended P_0^(5)(c | prev_c, g)
+    std::vector<std::vector<float>> codon_p0_5;     // blended log P_0(c | prev_c, sense, g)
+    std::vector<std::array<float, 64>> neg_log_surv_5;
+    // Competing stationary 3-state non-coding HMM {IG(g), HGC, CGI} (2 anomalous 1st-order components via EM)
+    bool cgi_enabled = false;
+    std::array<double, 2> cgi_pi{0.0, 0.0};
+    std::array<std::array<double, 4>, 2> p0_cgi{};
+    std::array<std::array<std::array<double, 4>, 4>, 2> p1_cgi{};
+    std::vector<std::array<std::array<std::array<float, 4>, 4>, 2>> cgi_llr; // [g][k][a][b] = log(p1_cgi[k][a][b] / p1[g][a][b])
+
+    void update_w5(double nc_frac, const GeneticCode& gcode) {
+        if (codon_p0_5_raw.empty()) return;
+        double nf = std::clamp(nc_frac, 0.0, 1.0);
+        double w5 = nf * nf;
+        codon_p0_5.assign(n_bins, std::vector<float>(64 * 64, -std::log(float(gcode.n_sense))));
+        neg_log_surv_5.assign(n_bins, {});
+        for (int g = 0; g < n_bins; ++g) {
+            for (int pc = 0; pc < 64; ++pc) {
+                int prev_b = pc & 3;
+                double surv = 0.0;
+                double raw[64];
+                for (int c = 0; c < 64; ++c) {
+                    double prob = (1.0 - w5) * codon_p0[g][prev_b][c] + w5 * double(codon_p0_5_raw[g][pc * 64 + c]);
+                    raw[c] = prob;
+                    if (!is_stop_idx(c, gcode)) surv += prob;
+                }
+                surv = std::max(1e-6, surv);
+                neg_log_surv_5[g][pc] = float(-std::log(surv));
+                for (int c = 0; c < 64; ++c) {
+                    if (is_stop_idx(c, gcode)) codon_p0_5[g][pc * 64 + c] = -30.0f;
+                    else codon_p0_5[g][pc * 64 + c] = float(std::log(std::max(1e-12, raw[c] / surv)));
+                }
+            }
+        }
+    }
+
+    void finalize_order5(const std::vector<std::vector<double>>& c6, const GeneticCode& gcode, double nc_frac = 1.0) {
+        codon_p0_5_raw.assign(n_bins, std::vector<float>(64 * 64, 1.0f / 64.0f));
+        for (int g = 0; g < n_bins; ++g) {
+            // Marginalize c6[g] (4096) suffix counts -> c5 (1024), c4 (256), c3 (64)
+            std::vector<double> c5(1024, 0.0), c4(256, 0.0), c3(64, 0.0);
+            const auto& h = c6[g];
+            for (int hex = 0; hex < 4096; ++hex) {
+                double v = h[hex];
+                if (v <= 0.0) continue;
+                c5[hex & 1023] += v;
+                c4[hex & 255] += v;
+                c3[hex & 63] += v;
+            }
+            std::vector<double> p2(64, 0.25), p3(256, 0.25), p4(1024, 0.25), p5(4096, 0.25);
+            constexpr double A2 = 64.0, A3 = 256.0, A4 = 1024.0, A5 = 4096.0;
+            for (int ctx = 0; ctx < 16; ++ctx) {
+                double s = c3[ctx*4] + c3[ctx*4+1] + c3[ctx*4+2] + c3[ctx*4+3];
+                int prev1 = ctx & 3;
+                for (int b = 0; b < 4; ++b) p2[ctx*4+b] = (c3[ctx*4+b] + A2 * p1[g][prev1][b]) / (s + A2);
+            }
+            for (int ctx = 0; ctx < 64; ++ctx) {
+                double s = c4[ctx*4] + c4[ctx*4+1] + c4[ctx*4+2] + c4[ctx*4+3];
+                int prev2 = ctx & 15;
+                for (int b = 0; b < 4; ++b) p3[ctx*4+b] = (c4[ctx*4+b] + A3 * p2[prev2*4+b]) / (s + A3);
+            }
+            for (int ctx = 0; ctx < 256; ++ctx) {
+                double s = c5[ctx*4] + c5[ctx*4+1] + c5[ctx*4+2] + c5[ctx*4+3];
+                int prev3 = ctx & 63;
+                for (int b = 0; b < 4; ++b) p4[ctx*4+b] = (c5[ctx*4+b] + A4 * p3[prev3*4+b]) / (s + A4);
+            }
+            for (int ctx = 0; ctx < 1024; ++ctx) {
+                double s = h[ctx*4] + h[ctx*4+1] + h[ctx*4+2] + h[ctx*4+3];
+                int prev4 = ctx & 255;
+                for (int b = 0; b < 4; ++b) p5[ctx*4+b] = (h[ctx*4+b] + A5 * p4[prev4*4+b]) / (s + A5);
+            }
+            for (int pc = 0; pc < 64; ++pc) {
+                for (int c = 0; c < 64; ++c) {
+                    int b0 = (c >> 4) & 3, b1 = (c >> 2) & 3, b2 = c & 3;
+                    int ctx4 = (pc << 2) | b0;
+                    int ctx5 = (ctx4 << 2) | b1;
+                    double prob5 = p3[(pc << 2) | b0] * p4[(ctx4 << 2) | b1] * p5[(ctx5 << 2) | b2];
+                    codon_p0_5_raw[g][pc * 64 + c] = float(prob5);
+                }
+            }
+        }
+        update_w5(nc_frac, gcode);
+    }
+
+    void fit_cgi(const std::vector<const std::vector<uint8_t>*>& seqs,
+                 const std::vector<LocalGCField>& gc_fields,
+                 const std::vector<std::vector<uint64_t>>* coding_bits = nullptr) {
+        cgi_enabled = false;
+        cgi_pi = {0.0, 0.0};
+        cgi_llr.assign(n_bins, {});
+        constexpr size_t WIN = 256;
+        struct WinStat { int g; float gc_f; float cpg_oe; float r[2]; uint16_t bc[4]; uint16_t dc[16]; };
+        auto win_unmasked_ge = [](const std::vector<uint64_t>* cm, size_t off) noexcept -> bool {
+            if (!cm) return true;
+            // WIN == 256 == 4 aligned 64-bit words
+            size_t w0 = off >> 6;
+            int masked = std::popcount((*cm)[w0]) + std::popcount((*cm)[w0 + 1])
+                       + std::popcount((*cm)[w0 + 2]) + std::popcount((*cm)[w0 + 3]);
+            return (256 - masked) >= 160;
+        };
+        size_t tot_wins = 0;
+        for (size_t s = 0; s < seqs.size(); ++s) {
+            const auto* cm = coding_bits ? &(*coding_bits)[s] : nullptr;
+            const size_t L = seqs[s]->size();
+            for (size_t off = 0; off + WIN <= L; off += WIN) {
+                if (win_unmasked_ge(cm, off)) ++tot_wins;
+            }
+        }
+        if (tot_wins < 80) return;
+        size_t stride = std::max<size_t>(1, tot_wins / 100000);
+        std::vector<WinStat> ws;
+        ws.reserve(std::min<size_t>(tot_wins, 105000));
+        size_t widx = 0;
+        for (size_t s = 0; s < seqs.size(); ++s) {
+            const auto& seq = *seqs[s];
+            const auto& gb = gc_fields[s].gc_bin;
+            const auto* cm = coding_bits ? &(*coding_bits)[s] : nullptr;
+            const size_t L = seq.size();
+            for (size_t off = 0; off + WIN <= L; off += WIN) {
+                if (!win_unmasked_ge(cm, off)) continue;
+                if (widx++ % stride != 0) continue;
+                WinStat w{};
+                int acgt = 0, gc = 0, cpg = 0;
+                for (size_t i = off; i < off + WIN; ++i) {
+                    if (cm && (((*cm)[i >> 6] >> (i & 63)) & 1ULL)) continue;
+                    uint8_t b = seq[i];
+                    if (b >= 4) continue;
+                    ++acgt;
+                    if (b == 1 || b == 2) ++gc;
+                    w.bc[b]++; w.bc[3 - b]++;
+                    if (i > off && seq[i - 1] < 4 && !(cm && (((*cm)[(i - 1) >> 6] >> ((i - 1) & 63)) & 1ULL))) {
+                        uint8_t pb = seq[i - 1];
+                        w.dc[(pb << 2) | b]++;
+                        w.dc[((3 - b) << 2) | (3 - pb)]++;
+                        if (pb == 1 && b == 2) ++cpg;
+                    }
+                }
+                if (acgt < 160) continue;
+                w.g = std::min<int>(gb[off + WIN / 2], n_bins - 1);
+                w.gc_f = float(gc) / float(acgt);
+                float exp_cpg = std::max(0.01f, 0.25f * w.gc_f * w.gc_f);
+                w.cpg_oe = (float(cpg) / float(acgt)) / exp_cpg;
+                ws.push_back(w);
+            }
+        }
+        const size_t NW = ws.size();
+        if (NW < 80) return;
+
+        // Initialize component 0 (HGC) on top 10% GC, component 1 (CGI) on top 0.5% CpG O/E * GC
+        std::vector<float> k0(NW), k1(NW);
+        for (size_t i = 0; i < NW; ++i) {
+            k0[i] = ws[i].gc_f;
+            k1[i] = ws[i].cpg_oe * ws[i].gc_f;
+        }
+        size_t q90 = (NW * 90) / 100;
+        size_t q995 = std::min(NW - 1, (NW * 995) / 1000);
+        std::nth_element(k0.begin(), k0.begin() + q90, k0.end());
+        std::nth_element(k1.begin(), k1.begin() + q995, k1.end());
+        float t0 = k0[q90], t1 = k1[q995];
+        for (auto& w : ws) {
+            bool is_c1 = (w.cpg_oe * w.gc_f >= t1);
+            bool is_c0 = (!is_c1 && w.gc_f >= t0);
+            w.r[0] = is_c0 ? 0.80f : 0.02f;
+            w.r[1] = is_c1 ? 0.80f : 0.002f;
+        }
+
+        std::vector<std::array<double, 16>> lp1_bg(n_bins);
+        for (int g = 0; g < n_bins; ++g)
+            for (int a = 0; a < 4; ++a)
+                for (int b = 0; b < 4; ++b)
+                    lp1_bg[g][(a << 2) | b] = std::log(std::max(1e-6, p1[g][a][b]));
+
+        double pi[3] = {0.895, 0.10, 0.005};
+        for (int it = 0; it < 10; ++it) {
+            double sc0[2][4] = {{1,1,1,1}, {1,1,1,1}};
+            double sc1[2][16];
+            for (int k = 0; k < 2; ++k) for (int d = 0; d < 16; ++d) sc1[k][d] = 1.0;
+            double sr[2] = {0.0, 0.0};
+            for (const auto& w : ws) {
+                for (int k = 0; k < 2; ++k) {
+                    double rk = w.r[k];
+                    sr[k] += rk;
+                    for (int b = 0; b < 4; ++b) sc0[k][b] += rk * w.bc[b];
+                    for (int d = 0; d < 16; ++d) sc1[k][d] += rk * w.dc[d];
+                }
+            }
+            pi[1] = std::clamp(sr[0] / double(NW), 1e-4, 0.30);
+            pi[2] = std::clamp(sr[1] / double(NW), 1e-4, 0.15);
+            pi[0] = std::max(0.50, 1.0 - pi[1] - pi[2]);
+            double psum = pi[0] + pi[1] + pi[2];
+            pi[0] /= psum; pi[1] /= psum; pi[2] /= psum;
+
+            double lp1_c[2][16];
+            for (int k = 0; k < 2; ++k) {
+                double s0 = sc0[k][0]+sc0[k][1]+sc0[k][2]+sc0[k][3];
+                for (int b = 0; b < 4; ++b) p0_cgi[k][b] = sc0[k][b] / s0;
+                for (int a = 0; a < 4; ++a) {
+                    double sa = sc1[k][a*4]+sc1[k][a*4+1]+sc1[k][a*4+2]+sc1[k][a*4+3];
+                    for (int b = 0; b < 4; ++b) {
+                        p1_cgi[k][a][b] = sc1[k][a*4+b] / sa;
+                        lp1_c[k][a*4+b] = std::log(std::max(1e-6, p1_cgi[k][a][b]));
+                    }
+                }
+            }
+            double lpi[3] = {std::log(pi[0]), std::log(pi[1]), std::log(pi[2])};
+            for (auto& w : ws) {
+                const auto& lb = lp1_bg[w.g];
+                double lv[3] = {lpi[0], lpi[1], lpi[2]};
+                for (int k = 0; k < 2; ++k) {
+                    double diff = 0.0;
+                    for (int d = 0; d < 16; ++d) diff += 0.5 * double(w.dc[d]) * (lp1_c[k][d] - lb[d]);
+                    lv[k + 1] += diff;
+                }
+                double mx = std::max({lv[0], lv[1], lv[2]});
+                double e0 = std::exp(std::max(-40.0, lv[0] - mx));
+                double e1 = std::exp(std::max(-40.0, lv[1] - mx));
+                double e2 = std::exp(std::max(-40.0, lv[2] - mx));
+                double Z = e0 + e1 + e2;
+                w.r[0] = float(e1 / Z);
+                w.r[1] = float(e2 / Z);
+            }
+        }
+        // Enable each anomalous component independently if distinct (mean KL >= 0.015 nats/bp)
+        for (int k = 0; k < 2; ++k) {
+            double skl = 0.0, sbp = 0.0;
+            for (const auto& w : ws) {
+                const auto& lb = lp1_bg[w.g];
+                double diff = 0.0, bp = 0.0;
+                for (int d = 0; d < 16; ++d) {
+                    double lp_c = std::log(std::max(1e-6, p1_cgi[k][d >> 2][d & 3]));
+                    diff += 0.5 * double(w.dc[d]) * (lp_c - lb[d]);
+                    bp += 0.5 * double(w.dc[d]);
+                }
+                skl += w.r[k] * diff;
+                sbp += w.r[k] * bp;
+            }
+            double mkl = (sbp > 100.0) ? (skl / sbp) : 0.0;
+            if (pi[k + 1] >= 0.0005 && mkl >= 0.015) {
+                cgi_pi[k] = pi[k + 1];
+                cgi_enabled = true;
+                for (int g = 0; g < n_bins; ++g)
+                    for (int a = 0; a < 4; ++a)
+                        for (int b = 0; b < 4; ++b)
+                            cgi_llr[g][k][a][b] = float(std::log(std::max(1e-6, p1_cgi[k][a][b])) - std::log(std::max(1e-6, p1[g][a][b])));
+            } else {
+                cgi_pi[k] = 0.0;
+                for (int g = 0; g < n_bins; ++g)
+                    for (int a = 0; a < 4; ++a)
+                        for (int b = 0; b < 4; ++b)
+                            cgi_llr[g][k][a][b] = 0.0f;
+            }
+        }
+    }
 
     void fit(const std::vector<const std::vector<uint8_t>*>& seqs,
              const std::vector<LocalGCField>& gc_fields,
@@ -43,22 +300,30 @@ struct BackgroundModel {
         for (int g = 0; g < n_bins; ++g)
             for (int a = 0; a < 4; ++a)
                 for (int b = 0; b < 4; ++b) c1[g][a][b] = 1.0;
+        std::vector<std::vector<double>> c6(n_bins, std::vector<double>(4096, 0.0));
 
         for (size_t s = 0; s < seqs.size(); ++s) {
             const auto& seq = *seqs[s];
             const auto& gb = gc_fields[s].gc_bin;
             const size_t L = seq.size();
+            int hex = 0, rhex = 0, run = 0;
             for (size_t i = 0; i < L; ++i) {
                 uint8_t b = seq[i];
-                if (b >= 4) continue;
+                if (b >= 4) { run = 0; hex = 0; rhex = 0; continue; }
                 int g = std::min<int>(gb[i], n_bins - 1);
                 // Symmetrize forward + reverse complement for strand-invariant background!
                 c0[g][b] += 1.0;
                 c0[g][3 - b] += 1.0;
-                if (i > 0 && seq[i - 1] < 4) {
+                if (run > 0) {
                     uint8_t prev = seq[i - 1];
                     c1[g][prev][b] += 1.0;
                     c1[g][3 - b][3 - prev] += 1.0;
+                }
+                hex = ((hex << 2) | int(b)) & 4095;
+                rhex = (rhex >> 2) | (int(3 - b) << 10);
+                if (++run >= 6) {
+                    c6[g][hex] += 1.0;
+                    c6[g][rhex] += 1.0;
                 }
             }
         }
@@ -66,6 +331,7 @@ struct BackgroundModel {
         codon_p0.resize(n_bins);
         sense_surv_p0.resize(n_bins);
         orf_rho.assign(n_bins, 0.95);
+        neg_log_p0_ag.assign(n_bins, std::log(16.0));
 
         for (int g = 0; g < n_bins; ++g) {
             double s0 = c0[g][0] + c0[g][1] + c0[g][2] + c0[g][3];
@@ -74,6 +340,7 @@ struct BackgroundModel {
                 double sa = c1[g][a][0] + c1[g][a][1] + c1[g][a][2] + c1[g][a][3];
                 for (int b = 0; b < 4; ++b) p1[g][a][b] = c1[g][a][b] / sa;
             }
+            neg_log_p0_ag[g] = -std::log(std::max(1e-6, p0[g][0] * p1[g][0][2]));
             for (int prev = 0; prev < 4; ++prev) {
                 double surv = 0.0;
                 for (int c = 0; c < 64; ++c) {
@@ -107,6 +374,8 @@ struct BackgroundModel {
             }
             orf_rho[g] = std::clamp(rho, 0.70, 0.999);
         }
+        finalize_order5(c6, gcode, 0.0);
+        fit_cgi(seqs, gc_fields, nullptr);
     }
 
 
@@ -116,7 +385,8 @@ struct BackgroundModel {
                        const std::vector<LocalGCField>& gc_fields,
                        const std::vector<std::vector<uint64_t>>& coding_bits,
                        int nb,
-                       const GeneticCode& gcode = GeneticCode::from_table(1)) {
+                       const GeneticCode& gcode = GeneticCode::from_table(1),
+                       double eval_bp_tot = 0.0) {
         size_t nc_tot = 0, all_tot = 0;
         for (size_t s = 0; s < seqs.size(); ++s) {
             for (size_t i = 0; i < seqs[s]->size(); ++i) {
@@ -136,6 +406,7 @@ struct BackgroundModel {
         for (int g = 0; g < n_bins; ++g)
             for (int a = 0; a < 4; ++a)
                 for (int b = 0; b < 4; ++b) c1[g][a][b] = 1.0;
+        std::vector<std::vector<double>> c6(n_bins, std::vector<double>(4096, 0.0));
 
         for (size_t s = 0; s < seqs.size(); ++s) {
             const auto& seq = *seqs[s];
@@ -143,23 +414,31 @@ struct BackgroundModel {
             const auto& cm = coding_bits[s];
             auto is_cm = [&](size_t idx) -> bool { return ((cm[idx >> 6] >> (idx & 63)) & 1ULL) != 0; };
             const size_t L = seq.size();
+            int hex = 0, rhex = 0, run = 0;
             for (size_t i = 0; i < L; ++i) {
-                if (is_cm(i)) continue;
+                if (is_cm(i)) { run = 0; hex = 0; rhex = 0; continue; }
                 uint8_t b = seq[i];
-                if (b >= 4) continue;
+                if (b >= 4) { run = 0; hex = 0; rhex = 0; continue; }
                 int g = std::min<int>(gb[i], n_bins - 1);
                 c0[g][b] += 1.0;
                 c0[g][3 - b] += 1.0;
-                if (i > 0 && !is_cm(i - 1) && seq[i - 1] < 4) {
+                if (run > 0) {
                     uint8_t prev = seq[i - 1];
                     c1[g][prev][b] += 1.0;
                     c1[g][3 - b][3 - prev] += 1.0;
+                }
+                hex = ((hex << 2) | int(b)) & 4095;
+                rhex = (rhex >> 2) | (int(3 - b) << 10);
+                if (++run >= 6) {
+                    c6[g][hex] += 1.0;
+                    c6[g][rhex] += 1.0;
                 }
             }
         }
         codon_p0.resize(n_bins);
         sense_surv_p0.resize(n_bins);
         orf_rho.assign(n_bins, 0.95);
+        neg_log_p0_ag.assign(n_bins, std::log(16.0));
         for (int g = 0; g < n_bins; ++g) {
             double s0 = c0[g][0] + c0[g][1] + c0[g][2] + c0[g][3];
             for (int b = 0; b < 4; ++b) p0[g][b] = c0[g][b] / s0;
@@ -167,6 +446,7 @@ struct BackgroundModel {
                 double sa = c1[g][a][0] + c1[g][a][1] + c1[g][a][2] + c1[g][a][3];
                 for (int b = 0; b < 4; ++b) p1[g][a][b] = c1[g][a][b] / sa;
             }
+            neg_log_p0_ag[g] = -std::log(std::max(1e-6, p0[g][0] * p1[g][0][2]));
             for (int prev = 0; prev < 4; ++prev) {
                 double surv = 0.0;
                 for (int c = 0; c < 64; ++c) {
@@ -191,6 +471,10 @@ struct BackgroundModel {
             }
             orf_rho[g] = std::clamp(rho, 0.70, 0.999);
         }
+        double denom = (eval_bp_tot > 0.0) ? eval_bp_tot : double(std::max<size_t>(1, all_tot));
+        double nc_frac = std::clamp(double(nc_tot) / denom, 0.0, 1.0);
+        finalize_order5(c6, gcode, nc_frac);
+        fit_cgi(seqs, gc_fields, &coding_bits);
     }
 
     // Exact Gumbel extreme-value long-ORF threshold (in codons) for genome length L at FWER eps:
@@ -212,13 +496,19 @@ struct CodingModel {
     std::vector<std::array<std::array<std::array<double, 4>, 4>, 3>> frame_cnt;
 
     // Precomputed log P_cds(c | prev_c, sense, g) for O(1) lookup during prefix-sum scan!
-    // Stored as flat [g][prev_c * 64 + cur_c]
+    // Stored as flat [g][prev_c * 64 + cur_c], plus marginal log_p_cds_marg[g][c] for first codon after stop/N.
     std::vector<std::vector<float>> log_p_cds;
+    std::vector<std::array<float, 64>> log_p_cds_marg;
     // Precomputed log P_0(c | prev_last, sense, g) and -log P_0(sense | prev_last, g)
     std::vector<std::array<std::array<float, 64>, 4>> log_p0_sense;
     std::vector<std::array<float, 4>> neg_log_surv;
+    std::vector<std::vector<float>> log_p0_sense_5;
+    std::vector<std::array<float, 64>> neg_log_surv_5;
     bool trained = false;
     double total_weighted_codons = 0.0;
+    double alt_pi = 0.0;
+    std::array<double, 64> alt_codon_p{};
+    std::vector<double> alt_dicodon_p;
 
     void reset(int nb) {
         n_bins = std::max(1, nb);
@@ -233,6 +523,102 @@ struct CodingModel {
         }
         trained = false;
         total_weighted_codons = 0.0;
+        alt_pi = 0.0;
+        alt_codon_p.fill(0.0);
+        alt_dicodon_p.clear();
+    }
+
+    // Fit a 2-component gene-level Bayesian coding mixture (primary vs atypical/HGT/plasmid/high-GC)
+    // via 6-step EM over per-gene sense-codon histograms.
+    std::vector<double> fit_atypical_component(const std::vector<std::array<double, 64>>& gene_hists, const GeneticCode& gcode) {
+        alt_pi = 0.0;
+        alt_codon_p.fill(0.0);
+        const size_t G = gene_hists.size();
+        if (G < 80) return {};
+        std::array<double, 64> tot{};
+        double sum_tot = 0.0;
+        for (const auto& h : gene_hists)
+            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c, gcode)) { tot[c] += h[c]; sum_tot += h[c]; }
+        if (sum_tot < 5000.0) return {};
+        std::array<double, 64> p_base{};
+        for (int c = 0; c < 64; ++c)
+            p_base[c] = is_stop_idx(c, gcode) ? 0.0 : (tot[c] + 0.5) / (sum_tot + 0.5 * double(gcode.n_sense));
+        std::vector<double> mean_ll(G, 0.0), ncod(G, 0.0);
+        for (size_t i = 0; i < G; ++i) {
+            double s = 0.0, n = 0.0;
+            for (int c = 0; c < 64; ++c) {
+                if (!is_stop_idx(c, gcode) && gene_hists[i][c] > 0.0) {
+                    s += gene_hists[i][c] * std::log(std::max(1e-12, p_base[c]));
+                    n += gene_hists[i][c];
+                }
+            }
+            ncod[i] = n;
+            mean_ll[i] = (n >= 30.0) ? (s / n) : 0.0;
+        }
+        std::vector<double> vals;
+        for (size_t i = 0; i < G; ++i) if (ncod[i] >= 30.0) vals.push_back(mean_ll[i]);
+        if (vals.size() < 60) return {};
+        size_t q10 = vals.size() / 10;
+        std::nth_element(vals.begin(), vals.begin() + q10, vals.end());
+        double thr = vals[q10];
+        std::vector<double> r(G, 0.02);
+        for (size_t i = 0; i < G; ++i) if (ncod[i] >= 30.0 && mean_ll[i] <= thr) r[i] = 0.8;
+
+        double pi = 0.10;
+        std::array<double, 64> p0{}, p1{};
+        for (int it = 0; it < 6; ++it) {
+            std::array<double, 64> c0{}, c1{};
+            double s0 = 0.0, s1 = 0.0, sr = 0.0;
+            for (size_t i = 0; i < G; ++i) {
+                if (ncod[i] < 30.0) continue;
+                sr += r[i];
+                double w0 = 1.0 - r[i], w1 = r[i];
+                for (int c = 0; c < 64; ++c) {
+                    if (is_stop_idx(c, gcode)) continue;
+                    c0[c] += w0 * gene_hists[i][c]; s0 += w0 * gene_hists[i][c];
+                    c1[c] += w1 * gene_hists[i][c]; s1 += w1 * gene_hists[i][c];
+                }
+            }
+            pi = std::clamp(sr / double(vals.size()), 0.01, 0.35);
+            for (int c = 0; c < 64; ++c) {
+                if (is_stop_idx(c, gcode)) { p0[c] = p1[c] = 0.0; continue; }
+                p0[c] = (c0[c] + 0.5) / (s0 + 0.5 * double(gcode.n_sense));
+                p1[c] = (c1[c] + 0.5) / (s1 + 0.5 * double(gcode.n_sense));
+            }
+            double lpo = std::log(pi / (1.0 - pi));
+            for (size_t i = 0; i < G; ++i) {
+                if (ncod[i] < 30.0) { r[i] = 0.0; continue; }
+                double diff = 0.0;
+                for (int c = 0; c < 64; ++c)
+                    if (!is_stop_idx(c, gcode) && gene_hists[i][c] > 0.0)
+                        diff += gene_hists[i][c] * (std::log(std::max(1e-12, p1[c])) - std::log(std::max(1e-12, p0[c])));
+                r[i] = 1.0 / (1.0 + std::exp(-std::clamp(lpo + diff, -30.0, 30.0)));
+            }
+        }
+        double kl = 0.0;
+        for (int c = 0; c < 64; ++c)
+            if (!is_stop_idx(c, gcode) && p1[c] > 1e-6 && p0[c] > 1e-6) kl += p1[c] * std::log(p1[c] / p0[c]);
+        if (kl >= 0.02) {
+            alt_pi = pi;
+            alt_codon_p = p1;
+            return r;
+        }
+        return {};
+    }
+
+    void finalize_alt_dicodon(const std::vector<double>& alt_dc_cnt, const GeneticCode& gcode) {
+        if (alt_pi <= 0.0 || alt_dc_cnt.size() != 64 * 64) { alt_dicodon_p.clear(); return; }
+        alt_dicodon_p.assign(64 * 64, 0.0);
+        const double alpha_dc = 0.5 * double(gcode.n_sense);
+        for (int pc = 0; pc < 64; ++pc) {
+            if (is_stop_idx(pc, gcode)) continue;
+            double rs = 0.0;
+            for (int c = 0; c < 64; ++c) if (!is_stop_idx(c, gcode)) rs += alt_dc_cnt[pc * 64 + c];
+            for (int c = 0; c < 64; ++c) {
+                if (!is_stop_idx(c, gcode))
+                    alt_dicodon_p[pc * 64 + c] = (alt_dc_cnt[pc * 64 + c] + alpha_dc * alt_codon_p[c]) / (rs + alpha_dc);
+            }
+        }
     }
 
     // Accumulate weighted sense-codon observations from a coding segment [s, e) (already in frame, (e-s)%3==0)
@@ -261,8 +647,12 @@ struct CodingModel {
     // Automatically shrinks dicodon -> codon -> frame-1st-order -> pooled-global -> uniform when data is scarce.
     void finalize(const BackgroundModel& bg, const GeneticCode& gcode = GeneticCode::from_table(1)) {
         log_p_cds.assign(n_bins, std::vector<float>(64 * 64, -std::log(float(gcode.n_sense))));
+        log_p_cds_marg.assign(n_bins, {});
+        for (int g = 0; g < n_bins; ++g) log_p_cds_marg[g].fill(-std::log(float(gcode.n_sense)));
         log_p0_sense.resize(n_bins);
         neg_log_surv.resize(n_bins);
+        log_p0_sense_5 = bg.codon_p0_5;
+        neg_log_surv_5 = bg.neg_log_surv_5;
 
         for (int g = 0; g < n_bins; ++g) {
             for (int prev = 0; prev < 4; ++prev) {
@@ -319,8 +709,10 @@ struct CodingModel {
             std::array<double, 64> p_gc_c{};
             const double alpha_c = 0.5 * double(gcode.n_sense);
             for (int c = 0; c < 64; ++c) {
-                if (is_stop_idx(c, gcode)) continue;
+                if (is_stop_idx(c, gcode)) { log_p_cds_marg[g][c] = -30.0f; continue; }
                 p_gc_c[c] = (codon_cnt[g][c] + alpha_c * p_pool_c[c]) / (g_tot + alpha_c);
+                double pm = (alt_pi > 0.0) ? ((1.0 - alt_pi) * p_gc_c[c] + alt_pi * alt_codon_p[c]) : p_gc_c[c];
+                log_p_cds_marg[g][c] = float(std::log(std::max(1e-12, pm)));
             }
 
             // Level 2: GC-bin dicodon probability shrunk toward mixture of (p_gc_c, p_pool_dc)
@@ -338,6 +730,7 @@ struct CodingModel {
                     }
                     double prior = 0.5 * p_gc_c[c] + 0.5 * p_pool_dc[pc * 64 + c];
                     double p = (dicodon_cnt[g][pc * 64 + c] + alpha_bin_dc * prior) / (row_sum + alpha_bin_dc);
+                    if (alt_pi > 0.0) { double pa = (!alt_dicodon_p.empty()) ? alt_dicodon_p[pc * 64 + c] : alt_codon_p[c]; p = (1.0 - alt_pi) * p + alt_pi * pa; }
                     log_p_cds[g][pc * 64 + c] = float(std::log(std::max(1e-12, p)));
                 }
             }
@@ -394,23 +787,69 @@ struct CodingModel {
         const bool has_drep = (dispersed_rep_mask != nullptr && dispersed_rep_mask->size() == L);
         
 
-        // Precompute exact 256-bp local GC fraction via O(L) prefix sums to neutralize
-        // extreme CpG islands / 70%-GC isochores that exceed coarse GC bin means!
-        std::vector<uint32_t> pgc256(L + 1, 0), pacgt256(L + 1, 0), pcpg256(L + 1, 0);
-        for (size_t i = 0; i < L; ++i) {
-            uint8_t b = seq[i];
-            pgc256[i + 1] = pgc256[i] + ((b == 1 || b == 2) ? 1u : 0u);
-            pacgt256[i + 1] = pacgt256[i] + ((b < 4) ? 1u : 0u);
-            uint32_t is_cpg = (i > 0 && seq[i - 1] == 1 && b == 2) ? 1u : 0u;
-            pcpg256[i + 1] = pcpg256[i] + is_cpg;
-        }
-        // Precompute per-bin expected GC & CpG observed/expected ratio from bg!
-        std::vector<double> bin_gc_bg(n_bins, 0.5), bin_cpg_oe(n_bins, 1.0);
-        for (int g = 0; g < n_bins; ++g) {
-            bin_gc_bg[g] = std::clamp(bg.p0[g][1] + bg.p0[g][2], 0.15, 0.85);
-            double exp_cpg = std::max(1e-4, bg.p0[g][1] * bg.p0[g][2]);
-            double obs_cpg = std::max(1e-4, bg.p0[g][1] * bg.p1[g][1][2]);
-            bin_cpg_oe[g] = std::clamp(obs_cpg / exp_cpg, 0.08, 2.0);
+        // Bidirectional 3-state {IG(g), HGC, CGI} HMM gauge subtraction: each direction is a normalized
+        // HMM marginal log-ratio against P_0^(1)(b_p | b_{p-1}, g), averaged for RC symmetry, leaving
+        // introns at zero relative cost. delta_nc[p] = 0.5*(delta_fwd[p] + delta_bwd[p])
+        // where delta_fwd[p] = log P_nc(b_p | b_{<p}) / P_0(b_p | b_{p-1}, g).
+        std::vector<float> delta_nc;
+        if (bg.cgi_enabled && L > 2) {
+            delta_nc.assign(L, 0.0f);
+            constexpr double L_CGI = 256.0;
+            const double p_exit = 1.0 / L_CGI;
+            double pi1 = std::clamp(bg.cgi_pi[0], 0.0, 0.30);
+            double pi2 = std::clamp(bg.cgi_pi[1], 0.0, 0.15);
+            double pi0 = std::max(0.50, 1.0 - pi1 - pi2);
+            double psum = pi0 + pi1 + pi2;
+            pi0 /= psum; pi1 /= psum; pi2 /= psum;
+            // Reversible star transitions IG <-> HGC and IG <-> CGI preserving exact stationary (pi0, pi1, pi2)
+            double a01 = std::clamp((pi1 / pi0) * p_exit, 0.0, 0.05);
+            double a02 = std::clamp((pi2 / pi0) * p_exit, 0.0, 0.05);
+            double a00 = 1.0 - a01 - a02;
+            double a10 = p_exit, a11 = 1.0 - p_exit;
+            double a20 = p_exit, a22 = 1.0 - p_exit;
+
+            std::vector<std::array<std::array<double, 16>, 2>> exp_r(n_bins);
+            for (int g = 0; g < n_bins; ++g)
+                for (int k = 0; k < 2; ++k)
+                    for (int a = 0; a < 4; ++a)
+                        for (int b = 0; b < 4; ++b)
+                            exp_r[g][k][(a << 2) | b] = (k == 0 ? (pi1 > 0.0) : (pi2 > 0.0)) ? std::exp(double(bg.cgi_llr[g][k][a][b])) : 1.0;
+            // Forward pass
+            double q0 = pi0, q1 = pi1, q2 = pi2;
+            for (size_t i = 0; i < L; ++i) {
+                double n0 = q0 * a00 + q1 * a10 + q2 * a20;
+                double n1 = q0 * a01 + q1 * a11;
+                double n2 = q0 * a02 + q2 * a22;
+                double r1 = 1.0, r2 = 1.0;
+                if (i > 0 && seq[i] < 4 && seq[i - 1] < 4) {
+                    int gb_i = std::min<int>(gc.gc_bin[i], n_bins - 1);
+                    int di = (int(seq[i - 1]) << 2) | int(seq[i]);
+                    r1 = exp_r[gb_i][0][di];
+                    r2 = exp_r[gb_i][1][di];
+                }
+                double z = n0 + n1 * r1 + n2 * r2;
+                delta_nc[i] = 0.5f * float(std::log(std::max(1e-12, z)));
+                double invz = 1.0 / z;
+                q0 = n0 * invz; q1 = n1 * r1 * invz; q2 = n2 * r2 * invz;
+            }
+            // Backward pass (reverse-complement symmetry)
+            q0 = pi0; q1 = pi1; q2 = pi2;
+            for (size_t i = L; i-- > 0; ) {
+                double n0 = q0 * a00 + q1 * a10 + q2 * a20;
+                double n1 = q0 * a01 + q1 * a11;
+                double n2 = q0 * a02 + q2 * a22;
+                double r1 = 1.0, r2 = 1.0;
+                if (i + 1 < L && seq[i] < 4 && seq[i + 1] < 4) {
+                    int gb_i = std::min<int>(gc.gc_bin[i], n_bins - 1);
+                    int di = (int(3 - seq[i + 1]) << 2) | int(3 - seq[i]);
+                    r1 = exp_r[gb_i][0][di];
+                    r2 = exp_r[gb_i][1][di];
+                }
+                double z = n0 + n1 * r1 + n2 * r2;
+                delta_nc[i] += 0.5f * float(std::log(std::max(1e-12, z)));
+                double invz = 1.0 / z;
+                q0 = n0 * invz; q1 = n1 * r1 * invz; q2 = n2 * r2 * invz;
+            }
         }
 
         for (int f = 0; f < 3; ++f) {
@@ -443,52 +882,10 @@ struct CodingModel {
                 // Stop-conditioned sense-codon excess (exact!)
                 double ll_cds = 0.0;
                 if (trained) {
-                    int pc_use = (prev_c >= 0) ? prev_c : c;
-                    double l_cds_sense = double(log_p_cds[g][pc_use * 64 + c]);
-                    double l_p0_sense = double(log_p0_sense[g][prev_b][c]);
-                    double surv_term = double(neg_log_surv[g][prev_b]);
+                    double l_cds_sense = (prev_c >= 0) ? double(log_p_cds[g][prev_c * 64 + c]) : double(log_p_cds_marg[g][c]);
+                    double l_p0_sense = (prev_c >= 0 && !log_p0_sense_5.empty()) ? double(log_p0_sense_5[g][prev_c * 64 + c]) : double(log_p0_sense[g][prev_b][c]);
+                    double surv_term = (prev_c >= 0 && !neg_log_surv_5.empty()) ? double(neg_log_surv_5[g][prev_c]) : double(neg_log_surv[g][prev_b]);
 
-                    // Continuous local-256bp GC tilt correction on null P_0 (neutralizes 70%-GC CpG-island
-                    // & extreme isochore decoy inflation without hurting genuine Z_3-asymmetric coding exons!):
-                    // Exact log-ratio of local-GC base prob vs bin-GC base prob on this codon:
-                    size_t wlo = (p > 128) ? (p - 128) : 0;
-                    size_t whi = std::min(L, p + 128);
-                    uint32_t wtot = pacgt256[whi] - pacgt256[wlo];
-                    if (wtot >= 64) {
-                        double g_loc = std::clamp(double(pgc256[whi] - pgc256[wlo]) / double(wtot), 0.15, 0.85);
-                        double g_bin = bin_gc_bg[g];
-                        if (std::abs(g_loc - g_bin) > 0.02) {
-                            int b0 = (c >> 4) & 3, b1 = (c >> 2) & 3, b2 = c & 3;
-                            int n_gc = ((b0 == 1 || b0 == 2) ? 1 : 0) + ((b1 == 1 || b1 == 2) ? 1 : 0) + ((b2 == 1 || b2 == 2) ? 1 : 0);
-                            // Exact log P_loc(c) / P_bin(c) for 3 bases + exact local stop-survival shift!
-                            double tilt = double(n_gc) * std::log(g_loc / g_bin) + double(3 - n_gc) * std::log((1.0 - g_loc) / (1.0 - g_bin));
-                            // Adjust stop survival for exact local GC: p_stop(g) = (1-g)/2 * ((1-g)^2/4 * 2 + g*(1-g)/4)
-                            auto loc_surv = [&](double gv) {
-                                double ps = gcode.local_stop_prob(gv);
-                                return std::clamp(1.0 - ps, 0.75, 0.998);
-                            };
-                            double s_loc = loc_surv(g_loc), s_bin = loc_surv(g_bin);
-                            // Update both stop-survival and sense-codon background identically!
-                            surv_term += (-std::log(s_loc)) - (-std::log(s_bin));
-                            l_p0_sense += tilt - (std::log(s_loc) - std::log(s_bin));
-                        }
-                        // Smooth continuous local-256bp CpG O/E tilt (applies identically to all genomes!):
-                        // Shrinks local count smoothly toward bin prior with pseudocount alpha=8 so small fluctuations vanish,
-                        // while genuine CpG islands (high local CpG O/E relative to depleted background) tilt smoothly!
-                        {
-                            int b0 = (c >> 4) & 3, b1 = (c >> 2) & 3, b2 = c & 3;
-                            int n_cpg = ((prev_b == 1 && b0 == 2) ? 1 : 0)
-                                      + ((b0 == 1 && b1 == 2) ? 1 : 0)
-                                      + ((b1 == 1 && b2 == 2) ? 1 : 0);
-                            if (n_cpg > 0) {
-                                double exp_loc_cpg = std::max(0.005, 0.25 * g_loc * g_loc);
-                                double prior_cpg = 8.0 * bin_cpg_oe[g] * exp_loc_cpg;
-                                double loc_cpg_rate = (double(pcpg256[whi] - pcpg256[wlo]) + prior_cpg) / (double(wtot) + 8.0);
-                                double loc_oe = std::clamp(loc_cpg_rate / exp_loc_cpg, bin_cpg_oe[g], 1.25);
-                                l_p0_sense += double(n_cpg) * std::log(loc_oe / bin_cpg_oe[g]);
-                            }
-                        }
-                    }
                     // Universal 2-component Kraft mixture null: P_0^univ = 0.5*P_0^Markov + 0.5*P_0^tandem
                     // Compute excess tandem compression of this codon over Markov background!
                     double l_markov_raw = std::log(std::max(1e-12, bg.codon_p0[g][prev_b][c]));
@@ -500,7 +897,8 @@ struct CodingModel {
                     // to avoid giving non-repetitive DNA a spurious +log(2)/codon gift vs raw Markov, clamp >= 0!
                     // (Exact conservative upper bound on log P_0^univ / P_0^Markov: max(0, l_t - l_m)!)
                     double rep_pen = std::max(0.0, tandem_penalty);
-                    ll_cds = surv_term + (l_cds_sense - l_p0_sense) - rep_pen;
+                    double cgi_pen = (!delta_nc.empty()) ? (double(delta_nc[p]) + double(delta_nc[p + 1]) + double(delta_nc[p + 2])) : 0.0;
+                    ll_cds = surv_term + (l_cds_sense - l_p0_sense) - rep_pen - cgi_pen;
                 } else {
                     // Stage 0 universal RNY + stop-survival prior before coding model is fitted
                     int b0 = (c >> 4) & 3, b2 = c & 3;

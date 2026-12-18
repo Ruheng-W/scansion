@@ -112,5 +112,8 @@ def write_gtf(genes: Sequence["GenePrediction"], out_gtf: str | Path) -> None:
                 cum += e - s + 1
             for (s, e), ph in zip(g.exons, phases):
                 fh.write(
+                    f"{g.chrom}\tSCANSION\texon\t{s}\t{e}\t{g.score:.2f}\t{g.strand}\t.\t{attrs}\n"
+                )
+                fh.write(
                     f"{g.chrom}\tSCANSION\tCDS\t{s}\t{e}\t{g.score:.2f}\t{g.strand}\t{ph}\t{attrs}\n"
                 )

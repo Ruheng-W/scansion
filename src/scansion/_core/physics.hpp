@@ -95,6 +95,7 @@ struct AcceptorPhysics {
     float ppt_run = 0.0f;
     float yag_score = 0.0f;
     float u12_bp = 0.0f;
+    float agez = 0.0f;
 };
 
 inline AcceptorPhysics acceptor_physics(const uint8_t* seq, size_t L, size_t acc_pos) noexcept {
@@ -113,6 +114,15 @@ inline AcceptorPhysics acceptor_physics(const uint8_t* seq, size_t L, size_t acc
     }
     out.ppt_frac = (tot > 0) ? (float(py) / float(tot)) : 0.5f;
     out.ppt_run = float(max_run) / 18.0f;
+
+    // AG-exclusion zone (AGEZ): distance upstream from acc_pos - 3 to nearest AG dinucleotide
+    int agez_d = 0;
+    size_t agez_lo = (acc_pos >= 63) ? (acc_pos - 63) : 0;
+    for (size_t i = acc_pos - 3; i-- > agez_lo; ) {
+        if (seq[i] == 0 && seq[i + 1] == 2) break;
+        ++agez_d;
+    }
+    out.agez = std::log1p(float(agez_d)) / 4.1f;
 
     uint8_t bm1 = seq[acc_pos - 1];
     out.yag_score = (bm1 == 1) ? 1.0f : ((bm1 == 3) ? 0.65f : ((bm1 == 2) ? -1.2f : -0.3f));

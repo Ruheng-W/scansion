@@ -15,9 +15,9 @@ namespace scansion {
 //   8 power-of-3 scales tau_s = 3^s in [3, 9, 27, 81, 243, 729, 2187, 6561] bp
 //   6 channels per scale (48 features/event):
 //     c0: GC indicator (C/G = +1, A/T = 0)
-//     c1: Purine-Pyrimidine skew (A/G = +1, C/T = -1)
+//     c1: GC-skew (G = +1, C = -1, A/T = 0)
 //     c2: AT-skew (A = +1, T = -1, C/G = 0)
-//     c3: Pyrimidine indicator (C/T = +1)
+//     c3: Pyrimidine-pyrimidine (YY) dinucleotide indicator
 //     c4: CpG dinucleotide indicator
 //     c5: log1p(RNA coverage) when RNA-seq GTF is provided (frame-blind)
 //   Memory: tile buffer ~12 MB/thread; returned event feature matrix ~48 floats/event.
@@ -85,9 +85,9 @@ inline std::vector<float> compute_tiled_iir_at_events(
             float* up = &u[i * IIR_CH];
             if (b < 4) {
                 up[0] = (b == 1 || b == 2) ? 1.0f : 0.0f;
-                up[1] = (b == 0 || b == 2) ? 1.0f : -1.0f;
+                up[1] = (b == 2) ? 1.0f : ((b == 1) ? -1.0f : 0.0f);
                 up[2] = (b == 0) ? 1.0f : ((b == 3) ? -1.0f : 0.0f);
-                up[3] = (b == 1 || b == 3) ? 1.0f : 0.0f;
+                up[3] = (gi + 1 < L && (b == 1 || b == 3) && (seq[gi + 1] == 1 || seq[gi + 1] == 3)) ? 1.0f : 0.0f;
                 up[4] = (gi + 1 < L && b == 1 && seq[gi + 1] == 2) ? 1.0f : 0.0f;
             }
             up[5] = has_rna ? std::log1p((*rna_cov)[gi]) : 0.0f;

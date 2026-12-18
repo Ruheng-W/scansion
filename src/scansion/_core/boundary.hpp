@@ -209,70 +209,93 @@ struct LogisticCalibrator {
             if (std_x[j] < 1e-6) std_x[j] = 1.0;
         }
 
-        beta[0] = log_prior_odds;
-        std::vector<double> H(D * D), grad(D), z(D);
-        for (int it = 0; it < 6; ++it) {
-            std::fill(H.begin(), H.end(), 0.0);
-            std::fill(grad.begin(), grad.end(), 0.0);
-            for (int j = 0; j < D; ++j) {
-                double lam = (j < int(lambdas.size())) ? lambdas[j] : 25.0;
-                H[j * D + j] = lam + 1e-6;
-                grad[j] = lam * (beta[j] - (j < int(beta0.size()) ? beta0[j] : 0.0));
-            }
-            for (size_t i = 0; i < N; ++i) {
-                double wi = sw[i];
-                if (wi <= 0.0) continue;
-                const float* xi = &X[i * raw_dim];
-                z[0] = 1.0;
-                double eta = beta[0];
-                for (int j = 0; j < raw_dim; ++j) {
-                    double zv = (xi[j] - mean_x[j]) / std_x[j];
-                    z[j + 1] = zv;
-                    eta += beta[j + 1] * zv;
-                }
-                eta = std::clamp(eta, -20.0, 20.0);
-                double p = 1.0 / (1.0 + std::exp(-eta));
-                double r = wi * (p - double(y[i]));
-                double v = wi * std::max(1e-6, p * (1.0 - p));
-                for (int a = 0; a < D; ++a) {
-                    grad[a] += r * z[a];
-                    double vza = v * z[a];
-                    double* Ha = &H[a * D];
-                    for (int b = 0; b <= a; ++b) Ha[b] += vza * z[b];
-                }
-            }
-            for (int a = 0; a < D; ++a)
-                for (int b = a + 1; b < D; ++b) H[a * D + b] = H[b * D + a];
-
-            if (!cholesky_solve(D, H, grad)) break;
-            double max_step = 0.0;
-            for (int j = 0; j < D; ++j) {
-                double step = std::clamp(grad[j], -3.0, 3.0);
-                beta[j] -= step;
-                max_step = std::max(max_step, std::abs(step));
-            }
-            if (max_step < 1e-4) break;
-        }
-        // EXACT KRAFT PARTITION NORMALIZATION: shift log_prior_odds so E_{neg}[exp(score_llr(x))] === 1.0!
-        // Guarantees ZERO free-money runaway on background / decoy DNA for ANY correlated feature set!
-        double max_eta = -1e30;
-        std::vector<double> neg_etas;
-        neg_etas.reserve(N);
-        for (size_t i = 0; i < N; ++i) {
-            if (y[i] > 0.5f) continue;
+        auto eval_eta = [&](size_t i) noexcept -> double {
             const float* xi = &X[i * raw_dim];
             double eta = beta[0];
             for (int j = 0; j < raw_dim; ++j) eta += beta[j + 1] * ((double(xi[j]) - mean_x[j]) / std_x[j]);
-            eta = std::clamp(eta, -15.0, 15.0);
+            return eta;
+        };
+
+        auto run_irls = [&](const std::vector<float>& w_vec, double init_lpo) {
+            beta[0] = init_lpo;
+            std::vector<double> H(D * D), grad(D), z(D);
+            for (int it = 0; it < 6; ++it) {
+                std::fill(H.begin(), H.end(), 0.0);
+                std::fill(grad.begin(), grad.end(), 0.0);
+                for (int j = 0; j < D; ++j) {
+                    double lam = (j < int(lambdas.size())) ? lambdas[j] : 25.0;
+                    H[j * D + j] = lam + 1e-6;
+                    grad[j] = lam * (beta[j] - (j < int(beta0.size()) ? beta0[j] : 0.0));
+                }
+                for (size_t i = 0; i < N; ++i) {
+                    double wi = w_vec[i];
+                    if (wi <= 0.0) continue;
+                    const float* xi = &X[i * raw_dim];
+                    z[0] = 1.0;
+                    double eta = beta[0];
+                    for (int j = 0; j < raw_dim; ++j) {
+                        double zv = (xi[j] - mean_x[j]) / std_x[j];
+                        z[j + 1] = zv;
+                        eta += beta[j + 1] * zv;
+                    }
+                    eta = std::clamp(eta, -20.0, 20.0);
+                    double p = 1.0 / (1.0 + std::exp(-eta));
+                    double r = wi * (p - double(y[i]));
+                    double v = wi * std::max(1e-6, p * (1.0 - p));
+                    for (int a = 0; a < D; ++a) {
+                        grad[a] += r * z[a];
+                        double vza = v * z[a];
+                        double* Ha = &H[a * D];
+                        for (int b = 0; b <= a; ++b) Ha[b] += vza * z[b];
+                    }
+                }
+                for (int a = 0; a < D; ++a)
+                    for (int b = a + 1; b < D; ++b) H[a * D + b] = H[b * D + a];
+
+                if (!cholesky_solve(D, H, grad)) break;
+                double max_step = 0.0;
+                for (int j = 0; j < D; ++j) {
+                    double step = std::clamp(grad[j], -3.0, 3.0);
+                    beta[j] -= step;
+                    max_step = std::max(max_step, std::abs(step));
+                }
+                if (max_step < 1e-4) break;
+            }
+        };
+
+        run_irls(sw, log_prior_odds);
+
+        // Weighted clamp-consistent Kraft partition normalization:
+        // Solve for shift s such that E_{neg, sw}[exp(clamp(eta - s, -max_llr - 1.5, max_llr))] == 1.0!
+        std::vector<double> neg_etas, neg_ws;
+        neg_etas.reserve(N); neg_ws.reserve(N);
+        double sum_nw = 0.0, min_e = 1e30, max_e = -1e30;
+        for (size_t i = 0; i < N; ++i) {
+            if (y[i] > 0.5f || sw[i] <= 0.0f) continue;
+            double eta = std::clamp(eval_eta(i), -30.0, 30.0);
             neg_etas.push_back(eta);
-            if (eta > max_eta) max_eta = eta;
+            neg_ws.push_back(double(sw[i]));
+            sum_nw += double(sw[i]);
+            if (eta < min_e) min_e = eta;
+            if (eta > max_e) max_e = eta;
         }
-        if (neg_etas.size() >= 30) {
-            double sum_exp = 0.0;
-            for (double e : neg_etas) sum_exp += std::exp(e - max_eta);
-            double log_mean_exp = max_eta + std::log(sum_exp / double(neg_etas.size()));
-            // Exact Kraft shift: E_{bg}[exp(eta - log_mean_exp)] == 1.000000!
-            log_prior_odds = log_mean_exp;
+        if (neg_etas.size() >= 30 && sum_nw > 1e-6) {
+            const double lo_c = -double(max_llr) - 1.5;
+            const double hi_c = double(max_llr);
+            auto mean_exp_shifted = [&](double s) -> double {
+                double acc = 0.0;
+                for (size_t i = 0; i < neg_etas.size(); ++i) {
+                    acc += neg_ws[i] * std::exp(std::clamp(neg_etas[i] - s, lo_c, hi_c));
+                }
+                return acc / sum_nw;
+            };
+            double lo_s = min_e - 1.0, hi_s = max_e + 1.0;
+            for (int it = 0; it < 28; ++it) {
+                double mid_s = 0.5 * (lo_s + hi_s);
+                if (mean_exp_shifted(mid_s) > 1.0) lo_s = mid_s;
+                else hi_s = mid_s;
+            }
+            log_prior_odds = 0.5 * (lo_s + hi_s);
         }
         fitted = true;
     }
@@ -294,15 +317,174 @@ struct LogisticCalibrator {
 //   empirical log-priors outside the logistic context scorer!).
 // ============================================================================
 
+// Conditional Plackett-Luce softmax with offset for competing in-ORF start codons.
+// Learns the exact local residual theta^T phi(s) over competing starts C_g where macro-IIR cancels.
+struct StartChoiceModel {
+    static constexpr int PL_DIM = 5;
+    std::array<double, PL_DIM> theta{}, mean_x{}, std_x{};
+    double bg_shift = 0.0;
+    bool fitted = false;
+
+    void reset() {
+        theta.fill(0.0); mean_x.fill(0.0); std_x.fill(1.0);
+        bg_shift = 0.0; fitted = false;
+    }
+
+    void fit(const std::vector<std::array<float, PL_DIM>>& X,
+             const std::vector<double>& offsets,
+             const std::vector<size_t>& grp_starts,
+             const std::vector<size_t>& grp_sizes,
+             const std::vector<size_t>& grp_win,
+             const std::vector<std::array<float, PL_DIM>>& bg_X,
+             double lambda = 40.0) {
+        reset();
+        const size_t G = grp_starts.size();
+        const size_t N = X.size();
+        if (G < 30 || N < 60) return;
+
+        for (size_t i = 0; i < N; ++i)
+            for (int j = 0; j < PL_DIM; ++j) mean_x[j] += X[i][j];
+        for (int j = 0; j < PL_DIM; ++j) mean_x[j] /= double(N);
+        std_x.fill(0.0);
+        for (size_t i = 0; i < N; ++i)
+            for (int j = 0; j < PL_DIM; ++j) {
+                double d = X[i][j] - mean_x[j];
+                std_x[j] += d * d;
+            }
+        for (int j = 0; j < PL_DIM; ++j) {
+            std_x[j] = std::sqrt(std_x[j] / double(N));
+            if (std_x[j] < 1e-6) std_x[j] = 1.0;
+        }
+
+        std::vector<double> H(PL_DIM * PL_DIM), grad(PL_DIM);
+        std::vector<double> probs;
+        for (int it = 0; it < 6; ++it) {
+            std::fill(H.begin(), H.end(), 0.0);
+            std::fill(grad.begin(), grad.end(), 0.0);
+            for (int j = 0; j < PL_DIM; ++j) {
+                H[j * PL_DIM + j] = lambda + 1e-6;
+                grad[j] = lambda * theta[j];
+            }
+            for (size_t g = 0; g < G; ++g) {
+                size_t s0 = grp_starts[g], m = grp_sizes[g], w = grp_win[g];
+                if (m < 2) continue;
+                probs.resize(m);
+                double mx = -1e30;
+                for (size_t k = 0; k < m; ++k) {
+                    double e = offsets[s0 + k];
+                    for (int j = 0; j < PL_DIM; ++j) e += theta[j] * ((X[s0 + k][j] - mean_x[j]) / std_x[j]);
+                    probs[k] = e;
+                    if (e > mx) mx = e;
+                }
+                double Z = 0.0;
+                for (size_t k = 0; k < m; ++k) { probs[k] = std::exp(probs[k] - mx); Z += probs[k]; }
+                double zbar[PL_DIM] = {};
+                for (size_t k = 0; k < m; ++k) {
+                    probs[k] /= Z;
+                    double pk = probs[k];
+                    double r = pk - ((k == w) ? 1.0 : 0.0);
+                    double zk[PL_DIM];
+                    for (int j = 0; j < PL_DIM; ++j) {
+                        zk[j] = (X[s0 + k][j] - mean_x[j]) / std_x[j];
+                        grad[j] += r * zk[j];
+                        zbar[j] += pk * zk[j];
+                    }
+                    for (int a = 0; a < PL_DIM; ++a)
+                        for (int b = 0; b <= a; ++b) H[a * PL_DIM + b] += pk * zk[a] * zk[b];
+                }
+                for (int a = 0; a < PL_DIM; ++a)
+                    for (int b = 0; b <= a; ++b) H[a * PL_DIM + b] -= zbar[a] * zbar[b];
+            }
+            for (int a = 0; a < PL_DIM; ++a)
+                for (int b = a + 1; b < PL_DIM; ++b) H[a * PL_DIM + b] = H[b * PL_DIM + a];
+            if (!LogisticCalibrator::cholesky_solve(PL_DIM, H, grad)) break;
+            double ms = 0.0;
+            for (int j = 0; j < PL_DIM; ++j) {
+                double st = std::clamp(grad[j], -2.0, 2.0);
+                theta[j] -= st;
+                ms = std::max(ms, std::abs(st));
+            }
+            if (ms < 1e-4) break;
+        }
+        // Clamp-consistent centering shift on background starts so E_{bg}[exp(clamp(e - bg_shift, -3.5, 3.5))] == 1.0
+        if (bg_X.size() >= 30) {
+            double mn = 1e30, mx = -1e30;
+            std::vector<double> bv(bg_X.size());
+            for (size_t i = 0; i < bg_X.size(); ++i) {
+                double e = 0.0;
+                for (int j = 0; j < PL_DIM; ++j) e += theta[j] * ((bg_X[i][j] - mean_x[j]) / std_x[j]);
+                bv[i] = e;
+                if (e < mn) mn = e;
+                if (e > mx) mx = e;
+            }
+            double lo_s = mn - 1.0, hi_s = mx + 1.0;
+            for (int it = 0; it < 28; ++it) {
+                double mid_s = 0.5 * (lo_s + hi_s);
+                double se = 0.0;
+                for (double e : bv) se += std::exp(std::clamp(e - mid_s, -3.5, 3.5));
+                if (se / double(bv.size()) > 1.0) lo_s = mid_s;
+                else hi_s = mid_s;
+            }
+            bg_shift = 0.5 * (lo_s + hi_s);
+        }
+        fitted = true;
+    }
+
+    inline float score(const float* raw_x) const noexcept {
+        if (!fitted) return 0.0f;
+        double e = 0.0;
+        for (int j = 0; j < PL_DIM; ++j) e += theta[j] * ((double(raw_x[j]) - mean_x[j]) / std_x[j]);
+        return float(std::clamp(e - bg_shift, -3.5, 3.5));
+    }
+};
+
+// 16-entry non-adjacent pairwise base log-odds table (e.g., U1 -1:+5 compensation)
+struct PairTable16 {
+    std::array<double, 16> sig{}, bg{};
+    std::array<float, 16> llr{};
+    double n_sig = 0.0, n_bg = 0.0;
+    bool ready = false;
+    void init() { sig.fill(0.5); bg.fill(0.5); llr.fill(0.0f); n_sig = n_bg = 0.0; ready = false; }
+    void add(const uint8_t* seq, size_t L, size_t pos, int d1, int d2, double w, bool is_sig) {
+        if (w <= 0.0) return;
+        int64_t p1 = int64_t(pos) + d1, p2 = int64_t(pos) + d2;
+        if (p1 < 0 || p2 < 0 || size_t(p1) >= L || size_t(p2) >= L) return;
+        uint8_t a = seq[p1], b = seq[p2];
+        if ((a | b) >= 4) return;
+        if (is_sig) { sig[(a << 2) | b] += w; n_sig += w; }
+        else        { bg[(a << 2) | b] += w; n_bg += w; }
+    }
+    void finalize() {
+        ready = (n_sig >= 30.0 && n_bg >= 100.0);
+        if (!ready) return;
+        double ss = 0.0, sb = 0.0;
+        for (int i = 0; i < 16; ++i) { ss += sig[i]; sb += bg[i]; }
+        for (int i = 0; i < 16; ++i) {
+            double ps = sig[i] / ss, pb = bg[i] / sb;
+            llr[i] = float(std::clamp(std::log(std::max(1e-6, ps) / std::max(1e-6, pb)), -4.0, 4.0));
+        }
+    }
+    float score(const uint8_t* seq, size_t L, size_t pos, int d1, int d2) const noexcept {
+        if (!ready) return 0.0f;
+        int64_t p1 = int64_t(pos) + d1, p2 = int64_t(pos) + d2;
+        if (p1 < 0 || p2 < 0 || size_t(p1) >= L || size_t(p2) >= L) return 0.0f;
+        uint8_t a = seq[p1], b = seq[p2];
+        if ((a | b) >= 4) return 0.0f;
+        return llr[(a << 2) | b];
+    }
+};
+
 struct BoundarySuite {
     WAM donor_wam;    // [-3..+6] (len 9, offset 3), skip 3,4 (GT/GC/AT)
+    PairTable16 donor_m1p5; // non-adjacent (-1, +5) U1 snRNA compensation (offsets -1, +4 from GT)
     WAM acc_wam;      // [-20..+3] (len 23, offset 20), skip 20,21 (AG/AC)
-    WAM start_wam;    // [-18..+6] (len 24, offset 18), skip 18,19,20 (ATG/GTG/TTG!)
+    WAM start_wam;    // [-36..+6] (len 42, offset 36), skip 36,37,38 (ATG/GTG/TTG!)
     WAM stop_wam;     // [-3..+6] (len 9, offset 3), skip 3,4,5 (TAA/TAG/TGA!)
 
     LogisticCalibrator donor_cal;
     LogisticCalibrator acc_cal;
     LogisticCalibrator start_cal;
+    StartChoiceModel start_choice;
 
     // Exact Bayes log-priors for non-canonical splice classes & alternative start codons
     float log_prior_gt = 0.0f;
@@ -324,27 +506,30 @@ struct BoundarySuite {
 
     void reset() {
         donor_wam.init(9, 3);
+        donor_m1p5.init();
         acc_wam.init(23, 20);
-        start_wam.init(24, 18);
+        start_wam.init(42, 36);
         stop_wam.init(9, 3);
         donor_cal = LogisticCalibrator{};
         acc_cal = LogisticCalibrator{};
         start_cal = LogisticCalibrator{};
+        start_choice.reset();
     }
 
     // Pure context-only feature dimensions (ZERO class indicators!):
-    //   Donor:    [wam_oof, u1_aff] + IIR_FEAT_DIM(48) = 50
-    //   Acceptor: [wam_oof, dg_u2, ppt_frac, ppt_run, yag] + IIR_FEAT_DIM(48) = 53
-    //   Start:    [wam_oof, rbs_aff, kozak_r_m3, kozak_g_p4] + IIR_FEAT_DIM(48) = 52
-    static constexpr int DON_RAW_DIM = 2 + IIR_FEAT_DIM;
-    static constexpr int ACC_RAW_DIM = 5 + IIR_FEAT_DIM;
-    static constexpr int STA_RAW_DIM = 4 + IIR_FEAT_DIM;
+    //   Donor:    [wam_oof, u1_aff, m1p5_oof] + IIR_FEAT_DIM(48) = 51
+    //   Acceptor: [wam_oof, dg_u2, ppt_frac, ppt_run, yag, agez] + IIR_FEAT_DIM(48) = 54
+    //   Start:    [wam_oof, rbs_aff, kozak_r_m3, kozak_g_p4, log1p_up_starts] + IIR_FEAT_DIM(48) = 53
+    static constexpr int DON_RAW_DIM = 3 + IIR_FEAT_DIM;
+    static constexpr int ACC_RAW_DIM = 6 + IIR_FEAT_DIM;
+    static constexpr int STA_RAW_DIM = 5 + IIR_FEAT_DIM;
 
-    inline void donor_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
+    inline void donor_features(const uint8_t* seq, size_t L, size_t pos, float wam_val, float pair_val,
                                const float* iir_row, float* out) const noexcept {
         out[0] = wam_val;
         out[1] = u1_duplex_affinity(seq, L, pos) - bg_u1_mean;
-        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[2 + k] = iir_row ? iir_row[k] : 0.0f;
+        out[2] = pair_val;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[3 + k] = iir_row ? iir_row[k] : 0.0f;
     }
 
     inline void acc_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
@@ -355,16 +540,18 @@ struct BoundarySuite {
         out[2] = ap.ppt_frac - bg_ppt_mean;
         out[3] = ap.ppt_run;
         out[4] = ap.yag_score;
-        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[5 + k] = iir_row ? iir_row[k] : 0.0f;
+        out[5] = ap.agez;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[6 + k] = iir_row ? iir_row[k] : 0.0f;
     }
 
     inline void start_features(const uint8_t* seq, size_t L, size_t pos, float wam_val,
-                               const float* iir_row, float* out) const noexcept {
+                               float log1p_up, const float* iir_row, float* out) const noexcept {
         out[0] = wam_val;
         out[1] = rbs_asd_affinity(seq, L, pos) - bg_rbs_mean;
         out[2] = (pos >= 3 && (seq[pos - 3] == 0 || seq[pos - 3] == 2)) ? 1.0f : 0.0f;
         out[3] = (pos + 3 < L && seq[pos + 3] == 2) ? 1.0f : 0.0f;
-        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[4 + k] = iir_row ? iir_row[k] : 0.0f;
+        out[4] = log1p_up;
+        for (int k = 0; k < IIR_FEAT_DIM; ++k) out[5 + k] = iir_row ? iir_row[k] : 0.0f;
     }
 
     inline float score_donor(const uint8_t* seq, size_t L, size_t pos, int dtype, const float* iir_row) const noexcept {
@@ -376,8 +563,9 @@ struct BoundarySuite {
         }
         float w = donor_wam.score(seq, L, pos, 3, 4);
         if (donor_cal.fitted) {
+            float pv = donor_m1p5.score(seq, L, pos, -1, 4);
             float feat[DON_RAW_DIM];
-            donor_features(seq, L, pos, w, iir_row, feat);
+            donor_features(seq, L, pos, w, pv, iir_row, feat);
             return donor_cal.score_llr(feat) + class_prior;
         }
         float phy = 0.85f * (u1_duplex_affinity(seq, L, pos) - bg_u1_mean) - bg_don_phy_logz;
@@ -403,13 +591,15 @@ struct BoundarySuite {
         return std::clamp(sc, -8.0f, 6.5f);
     }
 
-    inline float score_start(const uint8_t* seq, size_t L, size_t pos, int stype, const float* iir_row) const noexcept {
+    inline float score_start(const uint8_t* seq, size_t L, size_t pos, int stype, const float* iir_row, uint8_t n_up = 0) const noexcept {
         float class_prior = (stype == 0) ? log_prior_atg : (stype == 1 ? log_prior_gtg : log_prior_ttg);
-        float w = start_wam.score(seq, L, pos, 18, 19, 20);
+        float w = start_wam.score(seq, L, pos, 36, 37, 38);
         if (start_cal.fitted) {
             float feat[STA_RAW_DIM];
-            start_features(seq, L, pos, w, iir_row, feat);
-            return start_cal.score_llr(feat) + class_prior;
+            start_features(seq, L, pos, w, std::log1p(float(n_up)), iir_row, feat);
+            float base = start_cal.score_llr(feat) + class_prior;
+            if (start_choice.fitted) base += start_choice.score(feat);
+            return base;
         }
         float rbs = use_rbs ? (0.85f * (rbs_asd_affinity(seq, L, pos) - bg_rbs_mean)) : 0.0f;
         float koz = (pos >= 3 && (seq[pos - 3] == 0 || seq[pos - 3] == 2)) ? 0.5f : -0.2f;
@@ -417,18 +607,6 @@ struct BoundarySuite {
         return std::clamp(sc, -7.0f, 7.0f) + class_prior;
     }
 
-    inline float score_micro_exon(const uint8_t* seq, size_t L, size_t acc_pos, size_t don_pos) const noexcept {
-        if (don_pos <= acc_pos + 2) return 0.0f;
-        size_t elen = don_pos - (acc_pos + 2);
-        if (elen < 3 || elen > 36) return 0.0f;
-        auto ap = acceptor_physics(seq, L, acc_pos);
-        float u1 = u1_duplex_affinity(seq, L, don_pos) - bg_u1_mean;
-        float syn = 0.0f;
-        if (u1 > 1.8f && (ap.ppt_frac > bg_ppt_mean + 0.12f || ap.dg_u2 < -2.0f)) {
-            syn = std::min(3.0f, 0.35f * (u1 - 1.8f) + 2.5f * std::max(0.0f, ap.ppt_frac - bg_ppt_mean - 0.10f));
-        }
-        return syn;
-    }
 };
 
 } // namespace scansion

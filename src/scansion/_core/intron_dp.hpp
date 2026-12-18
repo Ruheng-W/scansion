@@ -59,6 +59,23 @@ struct IntronModel {
     double log_lnc_init = -7.0;
     double log_overlap_prior = -12.0;
     double log_edge_partial = -3.0;
+    // Empirical-Bayes signed operon-spacing log-ratio for delta = x_start - (x_stop + 3) in [-60, +30]
+    static constexpr int OP_MIN = -60;
+    static constexpr int OP_MAX = 30;
+    std::array<double, OP_MAX - OP_MIN + 1> operon_log_prior{};
+    bool operon_prior_fitted = false;
+
+    void init_operon_prior() {
+        for (int d = OP_MIN; d <= OP_MAX; ++d) {
+            operon_log_prior[d - OP_MIN] = (d < 0) ? -1.8 : 0.0;
+        }
+        operon_prior_fitted = false;
+    }
+
+    inline double operon_bonus(int delta) const noexcept {
+        if (delta < OP_MIN || delta > OP_MAX) return (delta < 0) ? log_overlap_prior : 0.0;
+        return operon_log_prior[delta - OP_MIN];
+    }
 
     void update_norm() {
         double z = 0.0;
@@ -244,19 +261,30 @@ inline std::vector<SparseEvent> extract_sparse_events(
 
     events.reserve(L / 6 + 16);
     events.push_back({0, EV_LEFT_EDGE, 0, 0, 0, 0.0f});
+    uint16_t starts_since_stop[3] = {0, 0, 0};
 
     for (size_t i = 0; i + 2 < L; ++i) {
         uint8_t b0 = seq[i], b1 = seq[i + 1], b2 = seq[i + 2];
-        if ((b0 | b1) >= 4) continue;
+        if ((b0 | b1) >= 4) {
+            if (codon_hits_gap(seq.data(), L, i)) starts_since_stop[i % 3] = 0;
+            continue;
+        }
+        if (b2 >= 4) {
+            if (codon_hits_gap(seq.data(), L, i)) starts_since_stop[i % 3] = 0;
+        }
 
         if (b1 == 3 && b2 == 2) { // _TG
+            int f = int(i % 3);
             if (b0 == 0) {
-                events.push_back({uint32_t(i), EV_START, 0, 0, 0, 0.0f});
+                uint8_t nup = uint8_t(std::min<uint16_t>(255, starts_since_stop[f]++));
+                events.push_back({uint32_t(i), EV_START, 0, 0, nup, 0.0f});
             } else if (allow_alt_starts && (b0 == 2 || b0 == 3)) {
-                events.push_back({uint32_t(i), EV_START, uint8_t(b0 == 2 ? 1 : 2), 0, 0, 0.0f});
+                uint8_t nup = uint8_t(std::min<uint16_t>(255, starts_since_stop[f]++));
+                events.push_back({uint32_t(i), EV_START, uint8_t(b0 == 2 ? 1 : 2), 0, nup, 0.0f});
             }
         }
         if (b0 == 3 && b2 < 4 && is_stop_codon(b0, b1, b2, gcode)) {
+            starts_since_stop[i % 3] = 0;
             events.push_back({uint32_t(i), EV_STOP, 0, 0, 0, 0.0f});
         }
         if (enable_splicing && i >= 3 && i + 4 < L) {
@@ -312,7 +340,7 @@ inline std::vector<SparseEvent> extract_sparse_events(
         } else if (e.kind == EV_ACCEPTOR) {
             e.bnd_score = bnd.score_acceptor(seq.data(), L, e.pos, e.subtype, iir_row);
         } else if (e.kind == EV_START) {
-            e.bnd_score = bnd.score_start(seq.data(), L, e.pos, e.subtype, iir_row);
+            e.bnd_score = bnd.score_start(seq.data(), L, e.pos, e.subtype, iir_row, e.pad);
         } else if (e.kind == EV_STOP) {
             e.bnd_score = bnd.stop_wam.ready ? bnd.stop_wam.score(seq.data(), L, e.pos, 3, 4, 5) : 0.0f;
         }
@@ -501,8 +529,11 @@ inline DecodeResult decode_strand_exact(
     bool allow_operon_overlap,
     bool allow_partial_5p,
     bool allow_partial_3p,
-    const GeneticCode& gcode = GeneticCode::from_table(1)
+    const GeneticCode& gcode = GeneticCode::from_table(1),
+    const uint8_t* gc_bin = nullptr,
+    const std::vector<double>* neg_log_p0_ag = nullptr
 ) {
+    (void)bnd;
     const size_t L = seq.size();
     const size_t M = events.size();
     DecodeResult out;
@@ -519,20 +550,23 @@ inline DecodeResult decode_strand_exact(
     double ig_sc = 0.0;
     int ig_id = add_node(-1, 0, 0, 0);
 
-    double cds_sc[3] = {NEG_INF, NEG_INF, NEG_INF};
-    int cds_id[3] = {-1, -1, -1};
-    size_t cds_k[3] = {0, 0, 0};
-    uint32_t cds_exon_start[3] = {0, 0, 0};
-    int cds_last_acc_pos[3] = {-1, -1, -1};
+    // Exact stop-bounded semi-Markov active exon-start lists (restores Bellman optimality
+    // across non-Markovian internal exon_def_log_prior + micro-exon synergy!).
+    struct ActiveStart {
+        double sc = NEG_INF;
+        int id = -1;
+        size_t k = 0;
+        uint32_t exon_start = 0;
+        int last_acc = -1; // -1 for start/partial exon; >= 0 for internal/terminal acceptor pos
+    };
+    std::vector<ActiveStart> active[3];
+    for (int f = 0; f < 3; ++f) active[f].reserve(16);
 
     // Pending phase-2 TA|GT (or TA|GC) bridge saved at EV_STOP(x-2) for EV_DONOR(x)
     struct PendingTADonor {
         uint32_t donor_pos = 0;
         int frame = -1;
-        double sc = NEG_INF;
-        int node_id = -1;
-        uint32_t exon_start = 0;
-        int last_acc = -1;
+        std::vector<ActiveStart> entries;
     } pending_ta;
 
     auto first_codon_ge = [](int f, size_t pos) noexcept -> size_t {
@@ -572,30 +606,139 @@ inline DecodeResult decode_strand_exact(
 
     struct RecentStart { uint32_t pos; int frame; float bnd_sc; };
     std::deque<RecentStart> recent_starts;
+    // Track recent winning stops for exact signed operon spacing delta in [-2, +30] (catches TGATG at -1!)
+    struct RecentStop { uint32_t end_pos; int frame; double sc; int node_id; };
+    std::deque<RecentStop> recent_stops;
 
     auto advance_cds = [&](int f, uint32_t target_pos) {
-        if (cds_sc[f] <= NEG_INF * 0.5) return;
+        auto& vec = active[f];
+        if (vec.empty()) return;
         size_t k_new = end_codon_le(f, target_pos);
-        if (k_new <= cds_k[f]) return;
-        if (pref.stops[f][k_new] != pref.stops[f][cds_k[f]]) {
-            cds_sc[f] = NEG_INF;
-            cds_id[f] = -1;
-            return;
+        size_t w = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            auto& a = vec[i];
+            if (k_new > a.k) {
+                if (pref.stops[f][k_new] != pref.stops[f][a.k]) continue;
+                a.sc += pref.pref[f][k_new] - pref.pref[f][a.k];
+                a.k = k_new;
+            }
+            if (w != i) vec[w] = a;
+            ++w;
         }
-        cds_sc[f] += pref.pref[f][k_new] - pref.pref[f][cds_k[f]];
-        cds_k[f] = k_new;
+        vec.resize(w);
     };
     auto advance_all = [&](uint32_t target_pos) {
         for (int f = 0; f < 3; ++f) advance_cds(f, target_pos);
     };
 
+    // Intronless single-winner test on a common codon index: an entry whose pending codons
+    // [k, kref) contain a stop cannot survive and never wins.
+    auto il_beats = [&](int f, const ActiveStart& cand) -> bool {
+        const auto& vec = active[f];
+        if (vec.empty()) return true;
+        const auto& PF = pref.pref[f];
+        const auto& ST = pref.stops[f];
+        size_t kref = std::max(cand.k, vec[0].k);
+        if (kref >= PF.size()) kref = PF.size() - 1;
+        auto eff = [&](const ActiveStart& a) -> double {
+            size_t ka = std::min(a.k, kref);
+            if (ST[kref] != ST[ka]) return NEG_INF;
+            return a.sc + PF[kref] - PF[ka];
+        };
+        return eff(cand) > eff(vec[0]);
+    };
+
+    // Exact Bellman-optimal dominance pruning + insertion into active[f] at current coordinate x
+    auto insert_active = [&](int f, uint32_t x, const ActiveStart& cand) {
+        auto& vec = active[f];
+        if (!im.enabled) {
+            // Intronless mode: no internal exon-length prior; single max strictly dominates once mature,
+            // and we keep at most the single best entry per frame (all have length prior 0).
+            if (vec.empty()) { vec.push_back(cand); return; }
+            if (il_beats(f, cand)) vec[0] = cand;
+            return;
+        }
+        // Compare all entries on a common codon index kref so pending straddling codons are aligned
+        // before applying the exact dominance bound (exon_def_log_prior in [-3.2, 0.0], flat past 3080 bp).
+        size_t kref = cand.k;
+        for (const auto& a : vec) if (a.k > kref) kref = a.k;
+        const auto& PF = pref.pref[f];
+        const auto& ST = pref.stops[f];
+        if (kref >= PF.size()) kref = PF.size() - 1;
+        auto eff = [&](const ActiveStart& a) -> double {
+            size_t ka = std::min(a.k, kref);
+            if (ST[kref] != ST[ka]) return NEG_INF;
+            return a.sc + PF[kref] - PF[ka];
+        };
+        auto doomed = [&](const ActiveStart& a) -> bool {
+            size_t ka = std::min(a.k, kref);
+            return ST[kref] != ST[ka];
+        };
+        double best_mature = NEG_INF, best_init_mature = NEG_INF, best_long_mature = NEG_INF;
+        auto recompute = [&]() {
+            best_mature = best_init_mature = best_long_mature = NEG_INF;
+            for (const auto& a : vec) {
+                if (x >= a.exon_start + 3) {
+                    double e = eff(a);
+                    if (e > best_mature) best_mature = e;
+                    if (a.last_acc < 0 && e > best_init_mature) best_init_mature = e;
+                    if (a.last_acc >= 0 && x > uint32_t(a.last_acc) + 5002 && e > best_long_mature) best_long_mature = e;
+                }
+            }
+        };
+        recompute();
+        double ce = eff(cand);
+        if (!doomed(cand)) {
+            if (cand.last_acc < 0 && ce <= best_init_mature) return;
+            if (best_mature > NEG_INF * 0.5 && ce <= best_mature - 3.2) return;
+        }
+        for (auto& a : vec) {
+            if (a.exon_start == cand.exon_start && a.last_acc == cand.last_acc) {
+                if (cand.sc > a.sc) a = cand;
+                return;
+            }
+        }
+        vec.push_back(cand);
+        if (vec.size() > 8) {
+            recompute();
+            size_t w = 0;
+            bool kept_init = false, kept_long = false;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                const auto& a = vec[i];
+                if (!doomed(a)) {
+                    double e = eff(a);
+                    bool mat = (x >= a.exon_start + 3);
+                    if (a.last_acc < 0) {
+                        if (mat) {
+                            if (e < best_init_mature - 1e-12 || kept_init) continue;
+                            kept_init = true;
+                        }
+                        if (best_mature > NEG_INF * 0.5 && mat && e <= best_mature - 3.2) continue;
+                    } else {
+                        bool is_long = mat && (x > uint32_t(a.last_acc) + 5002);
+                        if (is_long) {
+                            if (e < best_long_mature - 1e-12 || kept_long) continue;
+                            kept_long = true;
+                        }
+                        if (best_mature > NEG_INF * 0.5 && e <= best_mature - 3.2) continue;
+                    }
+                }
+                if (w != i) vec[w] = a;
+                ++w;
+            }
+            vec.resize(w);
+        }
+    };
+
     if (allow_partial_5p) {
         for (int f = 0; f < 3; ++f) {
-            cds_sc[f] = ig_sc + im.log_gene_init + im.log_edge_partial;
-            cds_k[f] = first_codon_ge(f, f);
-            cds_exon_start[f] = uint32_t(f);
-            cds_id[f] = add_node(ig_id, uint32_t(f), 5, uint8_t(f), 0.f, ig_sc);
-            cds_last_acc_pos[f] = -1;
+            ActiveStart a;
+            a.sc = ig_sc + im.log_gene_init + im.log_edge_partial;
+            a.k = first_codon_ge(f, f);
+            a.exon_start = uint32_t(f);
+            a.id = add_node(ig_id, uint32_t(f), 5, uint8_t(f), 0.f, ig_sc);
+            a.last_acc = -1;
+            active[f].push_back(a);
         }
     }
 
@@ -609,13 +752,66 @@ inline DecodeResult decode_strand_exact(
             int f = int(x % 3);
             advance_cds(f, x);
             double new_sc = ig_sc + im.log_gene_init + double(e.bnd_score);
-            if (new_sc > cds_sc[f]) {
-                cds_sc[f] = new_sc;
-                cds_k[f] = first_codon_ge(f, x);
-                cds_exon_start[f] = x;
-                cds_id[f] = add_node(ig_id, x, 1, uint8_t(f), 0.f, ig_sc);
-                cds_last_acc_pos[f] = -1;
+            int src_id = ig_id;
+            double src_dp = ig_sc;
+            const size_t start_k = first_codon_ge(f, x);
+            // Overlapping-stop candidate (delta < 0) starts one codon later, so it is kept separate
+            double ovl_sc = NEG_INF;
+            int ovl_src_id = -1;
+            double ovl_src_dp = 0.0;
+            size_t ovl_k = start_k;
+
+            // Check empirical-Bayes signed operon spacing delta in [-2, +30] from recent stops (catches TGATG at -1!)
+            if (allow_operon_overlap && !recent_stops.empty()) {
+                while (!recent_stops.empty() && x > recent_stops.front().end_pos + uint32_t(IntronModel::OP_MAX)) {
+                    recent_stops.pop_front();
+                }
+                for (const auto& rs : recent_stops) {
+                    int delta = int(x) - int(rs.end_pos);
+                    if (delta < -2 || delta > IntronModel::OP_MAX) continue;
+                    if (delta < 0 && rs.frame == f) continue;
+                    double op_sc = rs.sc + im.log_gene_init + im.operon_bonus(delta) + double(e.bnd_score);
+                    if (delta < 0) {
+                        if (op_sc > ovl_sc) {
+                            ovl_sc = op_sc;
+                            ovl_src_id = rs.node_id;
+                            ovl_src_dp = rs.sc;
+                            ovl_k = first_codon_ge(f, rs.end_pos);
+                        }
+                    } else if (op_sc > new_sc) {
+                        new_sc = op_sc;
+                        src_id = rs.node_id;
+                        src_dp = rs.sc;
+                    }
+                }
             }
+
+            auto try_start = [&](double sc, int sid, double sdp, size_t k) {
+                if (sc <= NEG_INF * 0.5) return;
+                ActiveStart cand;
+                cand.sc = sc;
+                cand.k = k;
+                cand.exon_start = x;
+                cand.last_acc = -1;
+                cand.id = -1;
+                bool worth = active[f].empty();
+                if (!worth) {
+                    if (!im.enabled) {
+                        worth = il_beats(f, cand);
+                    } else {
+                        // Only allocate trace node if cand can beat existing init_mature
+                        double best_im = NEG_INF;
+                        for (const auto& a : active[f]) if (a.last_acc < 0 && a.k == k && a.sc > best_im) best_im = a.sc;
+                        worth = (sc > best_im);
+                    }
+                }
+                if (worth) {
+                    cand.id = add_node(sid, x, 1, uint8_t(f), 0.f, sdp);
+                    insert_active(f, x, cand);
+                }
+            };
+            try_start(new_sc, src_id, src_dp, start_k);
+            try_start(ovl_sc, ovl_src_id, ovl_src_dp, ovl_k);
             if (allow_operon_overlap) {
                 while (!recent_starts.empty() && x > recent_starts.front().pos + 64) recent_starts.pop_front();
                 recent_starts.push_back({x, f, e.bnd_score});
@@ -624,38 +820,59 @@ inline DecodeResult decode_strand_exact(
         else if (e.kind == EV_STOP) {
             int f = int(x % 3);
             advance_cds(f, x);
-            if (cds_sc[f] > NEG_INF * 0.5) {
+            if (!active[f].empty()) {
                 // Save phase-2 TA|GT or TA|GC donor bridge BEFORE killing frame f at TAG!
                 if (im.enabled && x + 3 < L && seq[x] == 3 && seq[x + 1] == 0 && seq[x + 2] == 2 &&
-                    (seq[x + 3] == 3 || seq[x + 3] == 1) && (x + 2 >= cds_exon_start[f] + 3)) {
-                    pending_ta = {x + 2, f, cds_sc[f], cds_id[f], cds_exon_start[f], cds_last_acc_pos[f]};
+                    (seq[x + 3] == 3 || seq[x + 3] == 1)) {
+                    pending_ta.entries.clear();
+                    for (const auto& a : active[f]) {
+                        if (x + 2 >= a.exon_start + 3) pending_ta.entries.push_back(a);
+                    }
+                    if (!pending_ta.entries.empty()) {
+                        pending_ta.donor_pos = x + 2;
+                        pending_ta.frame = f;
+                    }
                 }
-                double end_sc = cds_sc[f] + double(e.bnd_score);
-                int stop_node = add_node(cds_id[f], x + 3, 2, uint8_t(f), 0.f, end_sc);
+                double best_f_sc = NEG_INF;
+                int best_f_id = -1;
+                for (const auto& a : active[f]) {
+                    if (a.sc > best_f_sc) { best_f_sc = a.sc; best_f_id = a.id; }
+                }
+                double end_sc = best_f_sc + double(e.bnd_score);
+                int stop_node = add_node(best_f_id, x + 3, 2, uint8_t(f), 0.f, end_sc);
                 if (end_sc > ig_sc) {
                     ig_sc = end_sc;
                     ig_id = stop_node;
                 }
                 if (allow_operon_overlap) {
+                    const uint32_t stop_end = x + 3;
+                    while (!recent_stops.empty() && stop_end > recent_stops.front().end_pos + uint32_t(IntronModel::OP_MAX) + 4) {
+                        recent_stops.pop_front();
+                    }
+                    if (recent_stops.empty() || end_sc > recent_stops.back().sc - 6.0) {
+                        recent_stops.push_back({stop_end, f, end_sc, stop_node});
+                    }
                     while (!recent_starts.empty() && x > recent_starts.front().pos + 60) recent_starts.pop_front();
                     for (const auto& rs : recent_starts) {
                         if (rs.frame == f || rs.pos > x) continue;
-                        if (!pref.is_stop_free(rs.frame, rs.pos, x + 3)) continue;
-                        advance_cds(rs.frame, x + 3);
-                        double ov_sc = end_sc + im.log_gene_init + im.log_overlap_prior + double(rs.bnd_sc);
-                        if (ov_sc > cds_sc[rs.frame]) {
-                            cds_sc[rs.frame] = ov_sc;
-                            cds_k[rs.frame] = first_codon_ge(rs.frame, x + 3);
-                            cds_exon_start[rs.frame] = rs.pos;
-                            cds_id[rs.frame] = add_node(stop_node, rs.pos, 1, uint8_t(rs.frame), 0.f, end_sc);
-                            cds_last_acc_pos[rs.frame] = -1;
+                        if (!pref.is_stop_free(rs.frame, rs.pos, stop_end)) continue;
+                        advance_cds(rs.frame, stop_end);
+                        int delta = int(rs.pos) - int(stop_end);
+                        double ov_sc = end_sc + im.log_gene_init + im.operon_bonus(delta) + double(rs.bnd_sc);
+                        ActiveStart ov;
+                        ov.sc = ov_sc;
+                        ov.k = first_codon_ge(rs.frame, stop_end);
+                        ov.exon_start = rs.pos;
+                        ov.id = -1;
+                        ov.last_acc = -1;
+                        if (il_beats(rs.frame, ov)) {
+                            ov.id = add_node(stop_node, rs.pos, 1, uint8_t(rs.frame), 0.f, end_sc);
+                            insert_active(rs.frame, stop_end, ov);
                         }
                     }
                 }
             }
-            cds_sc[f] = NEG_INF;
-            cds_id[f] = -1;
-            cds_last_acc_pos[f] = -1;
+            active[f].clear();
         }
         else if (e.kind == EV_DONOR && im.enabled) {
             advance_all(x);
@@ -668,38 +885,48 @@ inline DecodeResult decode_strand_exact(
                 cstate.nc_sc = NEG_INF; cstate.nc_id = -1; cstate.is_u12 = is_u12;
             }
 
-            auto emit_donor_from = [&](int f, double f_sc, int f_id, uint32_t ex_st, int last_acc) {
-                if (f_sc <= NEG_INF * 0.5) return;
-                // Strict >= 3 bp exon guard: eliminates -1/0/1/2 bp exons, split-start ATGT, and intronic Sigma_6 corruption!
-                if (x < ex_st + 3) return;
+            double best_sig_sc[6];
+            int best_sig_par[6];
+            for (int s = 0; s < 6; ++s) { best_sig_sc[s] = NEG_INF; best_sig_par[s] = -1; }
+
+            auto consider_donor_from = [&](int f, const ActiveStart& a) {
+                if (a.sc <= NEG_INF * 0.5) return;
+                if (x < a.exon_start + 3) return;
                 int phase = intron_phase_at_donor(x, f);
                 int sig = donor_sigma(seq.data(), x, phase);
                 double micro_bonus = 0.0;
-                if (last_acc >= 0) {
-                    uint32_t ap = uint32_t(last_acc);
+                if (a.last_acc >= 0) {
+                    uint32_t ap = uint32_t(a.last_acc);
                     if (x > ap + 2) {
                         size_t elen = x - (ap + 2);
-                        // Smooth continuous Log-Normal internal exon-definition prior + short-exon synergy
                         micro_bonus = im.exon_def_log_prior(elen);
-                        if (elen <= 36) micro_bonus += double(bnd.score_micro_exon(seq.data(), L, ap, x));
+                        
                     }
                 }
-                double d_sc = f_sc + double(e.bnd_score) + im.log_intron_open + micro_bonus;
-                int d_node = add_node(f_id, x, 3, uint8_t(sig));
-                bank[sig].enqueue(x, d_sc, d_node);
-                if (need_cache && d_sc > cstate.sc[sig]) {
-                    cstate.sc[sig] = d_sc;
-                    cstate.id[sig] = d_node;
+                double d_sc = a.sc + double(e.bnd_score) + im.log_intron_open + micro_bonus;
+                if (d_sc > best_sig_sc[sig]) {
+                    best_sig_sc[sig] = d_sc;
+                    best_sig_par[sig] = a.id;
                 }
             };
 
             for (int f = 0; f < 3; ++f) {
-                emit_donor_from(f, cds_sc[f], cds_id[f], cds_exon_start[f], cds_last_acc_pos[f]);
+                for (const auto& a : active[f]) consider_donor_from(f, a);
             }
-            // Recover phase-2 TA|GT (or TA|GC) donor that was saved at EV_STOP(x-2)!
             if (!is_u12 && pending_ta.frame >= 0 && pending_ta.donor_pos == x) {
-                emit_donor_from(pending_ta.frame, pending_ta.sc, pending_ta.node_id, pending_ta.exon_start, pending_ta.last_acc);
+                for (const auto& a : pending_ta.entries) consider_donor_from(pending_ta.frame, a);
                 pending_ta.frame = -1;
+                pending_ta.entries.clear();
+            }
+
+            for (int sig = 0; sig < 6; ++sig) {
+                if (best_sig_par[sig] < 0) continue;
+                int d_node = add_node(best_sig_par[sig], x, 3, uint8_t(sig));
+                bank[sig].enqueue(x, best_sig_sc[sig], d_node);
+                if (need_cache) {
+                    cstate.sc[sig] = best_sig_sc[sig];
+                    cstate.id[sig] = d_node;
+                }
             }
 
             if (!is_u12 && ev.has_rna()) {
@@ -725,6 +952,11 @@ inline DecodeResult decode_strand_exact(
             advance_all(acc_exon_start);
 
             auto ev_it = (e.flags & 1) ? ev.evid_introns_by_acc.find(x) : ev.evid_introns_by_acc.end();
+            double ag_norm = 2.7725887;
+            if (neg_log_p0_ag && !neg_log_p0_ag->empty()) {
+                size_t gi = gc_bin ? std::min<size_t>(gc_bin[x], neg_log_p0_ag->size() - 1) : 0;
+                ag_norm = (*neg_log_p0_ag)[gi];
+            }
 
             for (int sig = 0; sig < 6; ++sig) {
                 if (!sigma_allows_acceptor(sig, seq.data(), acc_exon_start, L, gcode)) continue;
@@ -739,7 +971,7 @@ inline DecodeResult decode_strand_exact(
                         if (req_ph >= 0 && req_ph != phase) continue;
                         auto cit = ev_don_cache.find(d_pos);
                         if (cit == ev_don_cache.end() || cit->second.id[sig] < 0) continue;
-                        if (cit->second.is_u12 != is_u12) continue; // strict spliceosome matching!
+                        if (cit->second.is_u12 != is_u12) continue;
                         int ilen = int(acc_exon_start) - int(d_pos);
                         double lp = im.log_prob_max(ilen);
                         if (lp <= NEG_INF * 0.5) lp = -14.0;
@@ -753,14 +985,15 @@ inline DecodeResult decode_strand_exact(
                 }
 
                 if (best_id >= 0) {
-                    // Exact -log P_0(AG) = log(16) = +2.7725887 normalization with Kraft-normalized boundaries
-                    double cand_cds = best_sc + double(e.bnd_score) + 2.7725887;
-                    if (cand_cds > cds_sc[f_next]) {
-                        cds_sc[f_next] = cand_cds;
-                        cds_k[f_next] = first_codon_ge(f_next, acc_exon_start);
-                        cds_exon_start[f_next] = acc_exon_start;
-                        cds_id[f_next] = add_node(best_id, acc_exon_start, 4, uint8_t(f_next), float(ev_bonus));
-                        cds_last_acc_pos[f_next] = int(x);
+                    double cand_cds = best_sc + double(e.bnd_score) + ag_norm;
+                    {  // Dominance is decided inside insert_active on a common codon index kref
+                        ActiveStart cand;
+                        cand.sc = cand_cds;
+                        cand.k = first_codon_ge(f_next, acc_exon_start);
+                        cand.exon_start = acc_exon_start;
+                        cand.id = add_node(best_id, acc_exon_start, 4, uint8_t(f_next), float(ev_bonus));
+                        cand.last_acc = int(x);
+                        insert_active(f_next, acc_exon_start, cand);
                     }
                 }
             }
@@ -780,7 +1013,7 @@ inline DecodeResult decode_strand_exact(
                     }
                 }
                 if (nb_id >= 0) {
-                    double cand_nc = nb_sc + double(e.bnd_score) + 2.7725887;
+                    double cand_nc = nb_sc + double(e.bnd_score) + ag_norm;
                     if (cand_nc > nc_ex_sc) {
                         nc_ex_sc = cand_nc;
                         nc_exon_start = acc_exon_start;
@@ -797,11 +1030,16 @@ inline DecodeResult decode_strand_exact(
             if (allow_partial_3p) {
                 advance_all(uint32_t(L));
                 for (int f = 0; f < 3; ++f) {
-                    if (cds_sc[f] > NEG_INF * 0.5) {
-                        double end_sc = cds_sc[f] + im.log_edge_partial;
+                    double best_f_sc = NEG_INF;
+                    int best_f_id = -1;
+                    for (const auto& a : active[f]) {
+                        if (a.sc > best_f_sc) { best_f_sc = a.sc; best_f_id = a.id; }
+                    }
+                    if (best_f_sc > NEG_INF * 0.5) {
+                        double end_sc = best_f_sc + im.log_edge_partial;
                         if (end_sc > ig_sc) {
                             ig_sc = end_sc;
-                            ig_id = add_node(cds_id[f], uint32_t(L), 6, uint8_t(f), 0.f, end_sc);
+                            ig_id = add_node(best_f_id, uint32_t(L), 6, uint8_t(f), 0.f, end_sc);
                         }
                     }
                 }

@@ -314,3 +314,134 @@ def test_repeat_mask_pos0_and_thread_determinism(tmp_path: Path):
     cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
     subprocess.run([cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+
+def test_v130_iir_full_rank_and_no_collinearity(tmp_path: Path):
+    """IIR channels c1 (GC-skew) and c3 (YY) must NOT be collinear (previously ch1 == -2*ch3)."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    src = tmp_path / "chk_iir_rank.cpp"
+    exe = tmp_path / "chk_iir_rank"
+    src.write_text(
+        '#include "iir_field.hpp"\n'
+        '#include <cmath>\n#include <random>\n#include <iostream>\n'
+        'int main() {\n'
+        '  std::mt19937_64 rng(123);\n'
+        '  const size_t L = 40000;\n'
+        '  std::vector<uint8_t> seq(L);\n'
+        '  for (size_t i = 0; i < L; ++i) seq[i] = uint8_t(rng() & 3);\n'
+        '  std::vector<uint32_t> pos;\n'
+        '  for (size_t i = 500; i + 500 < L; i += 200) pos.push_back(uint32_t(i));\n'
+        '  auto f = scansion::compute_tiled_iir_at_events(seq, pos, nullptr);\n'
+        '  double max_diff = 0.0;\n'
+        '  for (size_t i = 0; i < pos.size(); ++i) {\n'
+        '    double c1 = f[i * scansion::IIR_FEAT_DIM + 1];\n'
+        '    double c3 = f[i * scansion::IIR_FEAT_DIM + 3];\n'
+        '    max_diff = std::max(max_diff, std::abs(c1 + 2.0 * c3));\n'
+        '  }\n'
+        '  std::cout << "max_diff=" << max_diff << "\\n";\n'
+        '  return (max_diff > 0.1) ? 0 : 1;\n'
+        '}\n'
+    )
+    cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
+    subprocess.run([cxx, "-O2", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_v130_bg5_and_coding_mixture_normalization(tmp_path: Path):
+    """5th-order interpolated BackgroundModel and 2-component dicodon CodingModel must sum to 1.0."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    src = tmp_path / "chk_norm.cpp"
+    exe = tmp_path / "chk_norm"
+    src.write_text(
+        '#include "coding.hpp"\n'
+        '#include <cmath>\n#include <random>\n#include <iostream>\n'
+        'int main() {\n'
+        '  std::mt19937_64 rng(7);\n'
+        '  const size_t L = 50000;\n'
+        '  std::vector<uint8_t> seq(L);\n'
+        '  for (size_t i = 0; i < L; ++i) seq[i] = uint8_t(rng() & 3);\n'
+        '  std::vector<const std::vector<uint8_t>*> ptrs = {&seq};\n'
+        '  std::vector<scansion::LocalGCField> gcs;\n'
+        '  scansion::assign_global_gc_bins(ptrs, gcs);\n'
+        '  scansion::BackgroundModel bg;\n'
+        '  auto gc = scansion::GeneticCode::from_table(1);\n'
+        '  bg.fit(ptrs, gcs, 1, gc);\n'
+        '  for (int pc = 0; pc < 64; ++pc) {\n'
+        '    double s = 0.0;\n'
+        '    for (int c = 0; c < 64; ++c)\n'
+        '      if (!gc.is_stop_idx(c)) s += std::exp(double(bg.codon_p0_5[0][pc * 64 + c]));\n'
+        '    if (std::abs(s - 1.0) > 1e-4) { std::cerr << "bg5 sum=" << s << "\\n"; return 1; }\n'
+        '  }\n'
+        '  scansion::CodingModel cm; cm.reset(1);\n'
+        '  cm.add_coding_segment(seq.data(), gcs[0].gc_bin.data(), 0, L - 3, 1.0, gc);\n'
+        '  std::vector<std::array<double, 64>> hists(100);\n'
+        '  for (int i = 0; i < 100; ++i) for (int c = 0; c < 64; ++c)\n'
+        '    if (!gc.is_stop_idx(c)) hists[i][c] = (i < 20) ? ((c % 2 == 0) ? 5.0 : 0.5) : ((c % 2 == 1) ? 5.0 : 0.5);\n'
+        '  auto r = cm.fit_atypical_component(hists, gc);\n'
+        '  if (r.empty() || cm.alt_pi <= 0.0) { std::cerr << "mix2 did not activate\\n"; return 2; }\n'
+        '  cm.finalize(bg, gc);\n'
+        '  for (int pc = 0; pc < 64; ++pc) {\n'
+        '    if (gc.is_stop_idx(pc)) continue;\n'
+        '    double s = 0.0;\n'
+        '    for (int c = 0; c < 64; ++c)\n'
+        '      if (!gc.is_stop_idx(c)) s += std::exp(double(cm.log_p_cds[0][pc * 64 + c]));\n'
+        '    if (std::abs(s - 1.0) > 1e-4) { std::cerr << "cm sum=" << s << "\\n"; return 3; }\n'
+        '  }\n'
+        '  return 0;\n'
+        '}\n'
+    )
+    cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
+    subprocess.run([cxx, "-O2", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+
+def test_v130_fragmented_nanochromosomes_splicing_detected(tmp_path: Path):
+    """Assemblies > 8 Mb composed solely of short (< 50 kb) contigs must still run splicing OOF test."""
+    rng = np.random.default_rng(2026)
+    codons = np.array(["GCT", "GAA", "CTG", "AAA", "GGT", "ATC", "CCG", "CGT", "TTC", "GAC", "GCA", "GAG", "GAT", "GCG", "GCC", "GTG", "ATT", "ACT", "ACG", "AAT"])
+    bases = np.array(list("ACGT"))
+    p_bg = [0.31, 0.19, 0.19, 0.31]
+    fa = tmp_path / "nano.fa"
+    with open(fa, "w") as f:
+        for ci in range(1800):
+            ex1 = "ATG" + "".join(rng.choice(codons, size=120)) + "CAG"
+            intr = "GTAAGT" + "".join(rng.choice(bases, size=64, p=[0.35, 0.15, 0.15, 0.35])) + "TTTTTTTCAG"
+            ex2 = "".join(rng.choice(codons, size=120)) + "TAA"
+            pad1 = "".join(rng.choice(bases, size=2000, p=p_bg))
+            pad2 = "".join(rng.choice(bases, size=2000, p=p_bg))
+            f.write(f">c{ci}\n{pad1}{ex1}{intr}{ex2}{pad2}\n")
+    res = scansion.annotate(fa, tmp_path / "out.gff3", threads=8)
+    assert res.diagnostics.splicing_enabled is True
+    assert len(res.genes) >= 1200
+
+
+
+def test_v130_sample_blocks_proportional_mixed_sizes(tmp_path: Path):
+    """sample_blocks_proportional must not starve full blocks when mixed with short scaffolds."""
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    src = tmp_path / "chk_samp.cpp"
+    exe = tmp_path / "chk_samp"
+    src.write_text(
+        '#include "engine.hpp"\n'
+        '#include <iostream>\n#include <random>\n'
+        'int main() {\n'
+        '  std::vector<size_t> blocks;\n'
+        '  for (int i = 0; i < 2000; ++i) blocks.push_back(500000);\n'
+        '  for (int i = 0; i < 10000; ++i) blocks.push_back(2000);\n'
+        '  std::mt19937_64 rng(42);\n'
+        '  std::shuffle(blocks.begin(), blocks.end(), rng);\n'
+        '  auto picked = scansion::sample_blocks_proportional(blocks, 8000000, [](size_t b){ return b; });\n'
+        '  size_t big_bp = 0, tot_bp = 0;\n'
+        '  for (size_t b : picked) { tot_bp += b; if (b == 500000) big_bp += b; }\n'
+        '  double frac = double(big_bp) / std::max<size_t>(1, tot_bp);\n'
+        '  std::cout << "picked_bp=" << tot_bp << " big_frac=" << frac << "\\n";\n'
+        '  // True genome big_frac is 1000Mb / 1020Mb = 0.980; must stay >= 0.85 and picked_bp in [4Mb, 12Mb]\n'
+        '  return (frac >= 0.85 && tot_bp >= 4000000 && tot_bp <= 12000000) ? 0 : 1;\n'
+        '}\n'
+    )
+    cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
+    subprocess.run([cxx, "-O2", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    subprocess.run([str(exe)], check=True)
+
