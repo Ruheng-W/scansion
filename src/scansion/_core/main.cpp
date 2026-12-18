@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include <cctype>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -52,17 +53,26 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
     return out;
 }
 
+static bool has_gff_or_gtf_ext(const std::string& path) {
+    auto dot = path.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = path.substr(dot);
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return (ext == ".gtf" || ext == ".gff" || ext == ".gff3");
+}
+
 static void load_rna_evidence(const std::string& path, std::vector<ContigInput>& contigs) {
     std::unordered_map<std::string, size_t> idx;
     for (size_t i = 0; i < contigs.size(); ++i) idx[contigs[i].name] = i;
 
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open RNA evidence: " + path);
-    bool is_gtf = (path.ends_with(".gtf") || path.ends_with(".gff") || path.ends_with(".gff3"));
+    bool is_gtf = has_gff_or_gtf_ext(path);
 
     if (!is_gtf) {
         std::string line;
         while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') continue;
             std::istringstream iss(line);
             std::string chrom, col3;
@@ -99,6 +109,7 @@ static void load_rna_evidence(const std::string& path, std::vector<ContigInput>&
         std::unordered_map<std::string, std::tuple<size_t, char, float, std::vector<ExonRec>>> tx_map;
         std::string line;
         while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') continue;
             std::vector<std::string> cols;
             size_t p = 0;
@@ -191,13 +202,14 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
 
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open protein evidence: " + path);
-    bool is_gff = (path.ends_with(".gff") || path.ends_with(".gff3") || path.ends_with(".gtf"));
+    bool is_gff = has_gff_or_gtf_ext(path);
 
     if (is_gff) {
         struct CdsRec { uint32_t s, e; int phase; float ident; };
         std::unordered_map<std::string, std::tuple<size_t, char, std::vector<CdsRec>>> m_map;
         std::string line;
         while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') continue;
             std::vector<std::string> cols;
             size_t p = 0;
@@ -279,6 +291,7 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
         std::unordered_map<std::string, std::pair<size_t, bool>> group_meta;
         std::string line;
         while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') continue;
             std::istringstream iss(line);
             std::string col0, col1;
