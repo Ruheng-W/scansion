@@ -7,7 +7,7 @@ import gzip
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
-RC_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+RC_TABLE = str.maketrans("ACGTURYSWKMBDHVNacgturyswkmbdhvn", "TGCAAYRSWMKVHDBNtgcaayrswmkvhdbn")
 
 GENETIC_CODE: Dict[str, str] = {
     "TTT": "F", "TTC": "F", "TTA": "L", "TTG": "L",
@@ -37,23 +37,43 @@ def read_fasta(path: str | Path) -> Dict[str, str]:
     seqs: Dict[str, str] = {}
     cur: str | None = None
     buf: List[str] = []
-    opener = gzip.open if str(path).endswith(".gz") else open
+
+    def _flush() -> None:
+        if cur is None:
+            return
+        uname = cur
+        dup_idx = 2
+        while uname in seqs:
+            uname = f"{cur}_dup{dup_idx}"
+            dup_idx += 1
+        seqs[uname] = "".join(buf).upper()
+
+    opener = gzip.open if str(path).lower().endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as fh:
         for line in fh:
-            if line.startswith(">"):
-                if cur is not None:
-                    seqs[cur] = "".join(buf).upper()
-                cur = line[1:].split()[0]
+            stripped = line.rstrip("\r\n")
+            if not stripped:
+                continue
+            if stripped.startswith(">"):
+                _flush()
+                hdr = stripped[1:].lstrip(" \t")
+                sp = -1
+                for idx, ch in enumerate(hdr):
+                    if ch in (" ", "\t"):
+                        sp = idx
+                        break
+                cur = (hdr[:sp] if sp != -1 else hdr) if hdr else f"contig_{len(seqs) + 1}"
                 buf = []
             else:
-                buf.append(line.strip())
-        if cur is not None:
-            seqs[cur] = "".join(buf).upper()
+                if cur is None:
+                    cur = "contig_1"
+                buf.append(stripped.strip())
+        _flush()
     return seqs
 
 
 def translate_cds(dna: str, genetic_code: int = 1) -> str:
-    dna = dna.upper()
+    dna = dna.upper().replace("U", "T")
     aa: List[str] = []
     for i in range(0, len(dna) - 2, 3):
         c = dna[i : i + 3]
