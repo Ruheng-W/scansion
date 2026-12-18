@@ -9,6 +9,10 @@
 
 using namespace scansion;
 
+static inline bool is_fasta_ws(unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r';
+}
+
 static std::vector<ContigInput> read_fasta(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open FASTA: " + path);
@@ -45,8 +49,13 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
                                          : ("contig_" + std::to_string(out.size() + 1));
             cur_seq.clear();
         } else {
+            size_t s = 0;
+            while (s < line.size() && is_fasta_ws(static_cast<unsigned char>(line[s]))) ++s;
+            size_t e = line.size();
+            while (e > s && is_fasta_ws(static_cast<unsigned char>(line[e - 1]))) --e;
+            if (s == e) continue;
             if (cur_name.empty()) cur_name = "contig_1";
-            cur_seq += line;
+            cur_seq.append(line, s, e - s);
         }
     }
     flush_contig();

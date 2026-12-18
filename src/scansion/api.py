@@ -148,7 +148,7 @@ def annotate(
         diag_path = td_path / "diag.json"
 
         in_fa = genome_path
-        if str(in_fa).endswith(".gz"):
+        if str(in_fa).lower().endswith(".gz"):
             decomp = td_path / "genome_unpacked.fa"
             with gzip.open(in_fa, "rb") as fin, open(decomp, "wb") as fout:
                 shutil.copyfileobj(fin, fout)

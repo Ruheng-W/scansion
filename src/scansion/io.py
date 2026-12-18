@@ -65,9 +65,12 @@ def read_fasta(path: str | Path) -> Dict[str, str]:
                 cur = (hdr[:sp] if sp != -1 else hdr) if hdr else f"contig_{len(seqs) + 1}"
                 buf = []
             else:
+                seq_line = stripped.strip(" \t\v\f\r")
+                if not seq_line:
+                    continue
                 if cur is None:
                     cur = "contig_1"
-                buf.append(stripped.strip())
+                buf.append(seq_line)
         _flush()
     return seqs
 
