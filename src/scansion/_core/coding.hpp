@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace scansion {
 
@@ -120,67 +123,147 @@ struct BackgroundModel {
 
     void fit_cgi(const std::vector<const std::vector<uint8_t>*>& seqs,
                  const std::vector<LocalGCField>& gc_fields,
-                 const std::vector<std::vector<uint64_t>>* coding_bits = nullptr) {
+                 const std::vector<std::vector<uint64_t>>* coding_bits = nullptr,
+                 size_t max_windows = 200000) {
         cgi_enabled = false;
         cgi_pi = {0.0, 0.0};
         cgi_llr.assign(n_bins, {});
         constexpr size_t WIN = 256;
+        static_assert(WIN == 256, "fit_cgi aligned popcount fast path assumes WIN == 256");
+        constexpr int MIN_UNMASKED_BP = 160;
+        constexpr size_t MIN_SAMPLED_WINS = 160; // 2x80 (forward + reverse tiling)
         struct WinStat { int g; float gc_f; float cpg_oe; float r[2]; uint16_t bc[4]; uint16_t dc[16]; };
         auto win_unmasked_ge = [](const std::vector<uint64_t>* cm, size_t off) noexcept -> bool {
             if (!cm) return true;
-            // WIN == 256 == 4 aligned 64-bit words
-            size_t w0 = off >> 6;
-            int masked = std::popcount((*cm)[w0]) + std::popcount((*cm)[w0 + 1])
-                       + std::popcount((*cm)[w0 + 2]) + std::popcount((*cm)[w0 + 3]);
-            return (256 - masked) >= 160;
-        };
-        size_t tot_wins = 0;
-        for (size_t s = 0; s < seqs.size(); ++s) {
-            const auto* cm = coding_bits ? &(*coding_bits)[s] : nullptr;
-            const size_t L = seqs[s]->size();
-            for (size_t off = 0; off + WIN <= L; off += WIN) {
-                if (win_unmasked_ge(cm, off)) ++tot_wins;
-            }
-        }
-        if (tot_wins < 80) return;
-        size_t stride = std::max<size_t>(1, tot_wins / 100000);
-        std::vector<WinStat> ws;
-        ws.reserve(std::min<size_t>(tot_wins, 105000));
-        size_t widx = 0;
-        for (size_t s = 0; s < seqs.size(); ++s) {
-            const auto& seq = *seqs[s];
-            const auto& gb = gc_fields[s].gc_bin;
-            const auto* cm = coding_bits ? &(*coding_bits)[s] : nullptr;
-            const size_t L = seq.size();
-            for (size_t off = 0; off + WIN <= L; off += WIN) {
-                if (!win_unmasked_ge(cm, off)) continue;
-                if (widx++ % stride != 0) continue;
-                WinStat w{};
-                int acgt = 0, gc = 0, cpg = 0;
-                for (size_t i = off; i < off + WIN; ++i) {
-                    if (cm && (((*cm)[i >> 6] >> (i & 63)) & 1ULL)) continue;
-                    uint8_t b = seq[i];
-                    if (b >= 4) continue;
-                    ++acgt;
-                    if (b == 1 || b == 2) ++gc;
-                    w.bc[b]++; w.bc[3 - b]++;
-                    if (i > off && seq[i - 1] < 4 && !(cm && (((*cm)[(i - 1) >> 6] >> ((i - 1) & 63)) & 1ULL))) {
-                        uint8_t pb = seq[i - 1];
-                        w.dc[(pb << 2) | b]++;
-                        w.dc[((3 - b) << 2) | (3 - pb)]++;
-                        if (pb == 1 && b == 2) ++cpg;
-                    }
+            const size_t nwords = cm->size();
+            const size_t w0 = off >> 6;
+            if (w0 >= nwords) return true;
+            const unsigned sh = unsigned(off & 63);
+            int masked = 0;
+            if (sh == 0) {
+                if (w0 + 3 < nwords) {
+                    masked = std::popcount((*cm)[w0]) + std::popcount((*cm)[w0 + 1])
+                           + std::popcount((*cm)[w0 + 2]) + std::popcount((*cm)[w0 + 3]);
+                } else {
+                    for (size_t j = 0; j < 4 && w0 + j < nwords; ++j)
+                        masked += std::popcount((*cm)[w0 + j]);
                 }
-                if (acgt < 160) continue;
-                w.g = std::min<int>(gb[off + WIN / 2], n_bins - 1);
-                w.gc_f = float(gc) / float(acgt);
-                float exp_cpg = std::max(0.01f, 0.25f * w.gc_f * w.gc_f);
-                w.cpg_oe = (float(cpg) / float(acgt)) / exp_cpg;
-                ws.push_back(w);
+            } else if (w0 + 4 < nwords) {
+                masked = std::popcount((*cm)[w0] >> sh)
+                       + std::popcount((*cm)[w0 + 1])
+                       + std::popcount((*cm)[w0 + 2])
+                       + std::popcount((*cm)[w0 + 3])
+                       + std::popcount((*cm)[w0 + 4] & ((1ULL << sh) - 1ULL));
+            } else {
+                masked = std::popcount((*cm)[w0] >> sh);
+                for (size_t j = 1; j < 4 && w0 + j < nwords; ++j)
+                    masked += std::popcount((*cm)[w0 + j]);
+            }
+            return (int(WIN) - masked) >= MIN_UNMASKED_BP;
+        };
+        // RC-symmetric and contig-order-invariant window tiling: sample both
+        // forward-aligned [k*WIN, (k+1)*WIN) and reverse-aligned [L-(k+1)*WIN, L-k*WIN)
+        // windows (weight 0.5 compensates the 2x tiling; when L % WIN == 0 each window
+        // is paired with its exact twin). Under reverse complement, pair k maps to the
+        // exact same per-contig index k (fwd(k) <-> rev(k)), so regular per-contig
+        // stratified stepping (k % stride == 0) is RC- and contig-order-invariant with
+        // zero subsampling variance at stride > 1.
+        struct Chunk { size_t s; size_t k0; size_t k1; };
+        constexpr size_t CHUNK_K = 16384; // 4 Mb per chunk for balanced OpenMP scaling
+        std::vector<Chunk> chunks;
+        size_t total_k = 0;
+        for (size_t s = 0; s < seqs.size(); ++s) {
+            const size_t n_w = seqs[s]->size() / WIN;
+            total_k += n_w;
+            for (size_t k0 = 0; k0 < n_w; k0 += CHUNK_K) {
+                chunks.push_back({s, k0, std::min(n_w, k0 + CHUNK_K)});
             }
         }
+        size_t tot_wins = 0;
+        if (!coding_bits) {
+            tot_wins = 2 * total_k;
+        } else {
+            #ifdef _OPENMP
+            const bool do_omp_cnt = (total_k >= 32768 && !omp_in_parallel());
+            #pragma omp parallel for reduction(+:tot_wins) schedule(dynamic, 1) if(do_omp_cnt)
+            #endif
+            for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                const auto ch = chunks[ci];
+                const auto* cm = &(*coding_bits)[ch.s];
+                const size_t L = seqs[ch.s]->size();
+                size_t loc = 0;
+                for (size_t k = ch.k0; k < ch.k1; ++k) {
+                    if (win_unmasked_ge(cm, k * WIN)) ++loc;
+                    if (win_unmasked_ge(cm, L - (k + 1) * WIN)) ++loc;
+                }
+                tot_wins += loc;
+            }
+        }
+        if (tot_wins < MIN_SAMPLED_WINS) return;
+        const size_t eff_cap = std::max<size_t>(MIN_SAMPLED_WINS, max_windows);
+        const size_t stride = std::max<size_t>(1, tot_wins / eff_cap);
+        std::vector<std::vector<WinStat>> chunk_ws(chunks.size());
+        #ifdef _OPENMP
+        const bool do_omp_scan = (total_k >= 32768 && !omp_in_parallel());
+        #pragma omp parallel for schedule(dynamic, 1) if(do_omp_scan)
+        #endif
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            const auto ch = chunks[ci];
+            const auto& seq = *seqs[ch.s];
+            const auto& gb = gc_fields[ch.s].gc_bin;
+            const auto* cm = coding_bits ? &(*coding_bits)[ch.s] : nullptr;
+            const size_t L = seq.size();
+            const size_t rem = ch.k0 % stride;
+            const size_t k_start = (rem == 0) ? ch.k0 : (ch.k0 + (stride - rem));
+            auto& loc = chunk_ws[ci];
+            for (size_t k = k_start; k < ch.k1; k += stride) {
+                const size_t offs[2] = {k * WIN, L - (k + 1) * WIN};
+                for (int dir = 0; dir < 2; ++dir) {
+                    const size_t off = offs[dir];
+                    if (!win_unmasked_ge(cm, off)) continue;
+                    WinStat w{};
+                    int acgt = 0, gc = 0, cpg = 0;
+                    for (size_t i = off; i < off + WIN; ++i) {
+                        if (cm && (i >> 6) < cm->size() && (((*cm)[i >> 6] >> (i & 63)) & 1ULL)) continue;
+                        uint8_t b = seq[i];
+                        if (b >= 4) continue;
+                        ++acgt;
+                        if (b == 1 || b == 2) ++gc;
+                        w.bc[b]++; w.bc[3 - b]++;
+                        if (i > off && seq[i - 1] < 4 && !(cm && ((i - 1) >> 6) < cm->size() && (((*cm)[(i - 1) >> 6] >> ((i - 1) & 63)) & 1ULL))) {
+                            uint8_t pb = seq[i - 1];
+                            w.dc[(pb << 2) | b]++;
+                            w.dc[((3 - b) << 2) | (3 - pb)]++;
+                            if (pb == 1 && b == 2) ++cpg;
+                        }
+                    }
+                    if (acgt < MIN_UNMASKED_BP) continue;
+                    size_t mid_idx = off + (dir == 0 ? (WIN / 2) : (WIN / 2 - 1));
+                    w.g = std::min<int>(gb[mid_idx], n_bins - 1);
+                    w.gc_f = float(gc) / float(acgt);
+                    float exp_cpg = std::max(0.01f, 0.25f * w.gc_f * w.gc_f);
+                    w.cpg_oe = (float(cpg) / float(acgt)) / exp_cpg;
+                    loc.push_back(w);
+                }
+            }
+        }
+        size_t total_ws = 0;
+        for (const auto& loc : chunk_ws) total_ws += loc.size();
+        std::vector<WinStat> ws;
+        ws.reserve(total_ws);
+        for (const auto& loc : chunk_ws) ws.insert(ws.end(), loc.begin(), loc.end());
         const size_t NW = ws.size();
-        if (NW < 80) return;
+        if (NW < MIN_SAMPLED_WINS) return;
+        // Canonical sort ensures bit-exact IEEE-754 summation invariance under RC and contig reorder
+        // whenever gc_bin and coding_bits are RC-symmetric.
+        std::sort(ws.begin(), ws.end(), [](const WinStat& a, const WinStat& b) {
+            if (a.g != b.g) return a.g < b.g;
+            if (a.gc_f != b.gc_f) return a.gc_f < b.gc_f;
+            if (a.cpg_oe != b.cpg_oe) return a.cpg_oe < b.cpg_oe;
+            for (int i = 0; i < 4; ++i) if (a.bc[i] != b.bc[i]) return a.bc[i] < b.bc[i];
+            for (int i = 0; i < 16; ++i) if (a.dc[i] != b.dc[i]) return a.dc[i] < b.dc[i];
+            return false;
+        });
 
         // Initialize component 0 (HGC) on top 10% GC, component 1 (CGI) on top 0.5% CpG O/E * GC
         std::vector<float> k0(NW), k1(NW);
@@ -216,8 +299,10 @@ struct BackgroundModel {
                 for (int k = 0; k < 2; ++k) {
                     double rk = w.r[k];
                     sr[k] += rk;
-                    for (int b = 0; b < 4; ++b) sc0[k][b] += rk * w.bc[b];
-                    for (int d = 0; d < 16; ++d) sc1[k][d] += rk * w.dc[d];
+                    // 0.5 weight preserves Dirichlet pseudocount ratio under 2-direction tiling
+                    double rkw = 0.5 * rk;
+                    for (int b = 0; b < 4; ++b) sc0[k][b] += rkw * w.bc[b];
+                    for (int d = 0; d < 16; ++d) sc1[k][d] += rkw * w.dc[d];
                 }
             }
             pi[1] = std::clamp(sr[0] / double(NW), 1e-4, 0.30);
@@ -239,7 +324,12 @@ struct BackgroundModel {
                 }
             }
             double lpi[3] = {std::log(pi[0]), std::log(pi[1]), std::log(pi[2])};
-            for (auto& w : ws) {
+            #ifdef _OPENMP
+            const bool do_omp_em = (NW >= 32768 && !omp_in_parallel());
+            #pragma omp parallel for schedule(static) if(do_omp_em)
+            #endif
+            for (size_t i = 0; i < NW; ++i) {
+                auto& w = ws[i];
                 const auto& lb = lp1_bg[w.g];
                 double lv[3] = {lpi[0], lpi[1], lpi[2]};
                 for (int k = 0; k < 2; ++k) {
@@ -267,8 +357,8 @@ struct BackgroundModel {
                     diff += 0.5 * double(w.dc[d]) * (lp_c - lb[d]);
                     bp += 0.5 * double(w.dc[d]);
                 }
-                skl += w.r[k] * diff;
-                sbp += w.r[k] * bp;
+                skl += 0.5 * w.r[k] * diff;
+                sbp += 0.5 * w.r[k] * bp;
             }
             double mkl = (sbp > 100.0) ? (skl / sbp) : 0.0;
             if (pi[k + 1] >= 0.0005 && mkl >= 0.015) {
