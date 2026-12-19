@@ -93,6 +93,13 @@ inline std::vector<float> compute_tiled_iir_at_events(
             up[5] = has_rna ? std::log1p((*rna_cov)[gi]) : 0.0f;
         }
 
+        std::array<double, IIR_CH> u_sum{};
+        for (size_t i = 0; i < W; ++i) {
+            const float* up = &u[i * IIR_CH];
+            for (int c = 0; c < IIR_CH; ++c) u_sum[c] += double(up[c]);
+        }
+        std::array<float, IIR_CH> u_mean{};
+        for (int c = 0; c < IIR_CH; ++c) u_mean[c] = float(u_sum[c] / double(std::max<size_t>(1, W)));
         std::array<float, IIR_CH> state{};
         for (int s = 0; s < IIR_SCALES; ++s) {
             const float a = alphas[s];
@@ -100,7 +107,7 @@ inline std::vector<float> compute_tiled_iir_at_events(
             const int f_off = s * IIR_CH;
 
             // Forward pass: subtract h_s^+[pos]
-            for (int c = 0; c < IIR_CH; ++c) state[c] = u[c];
+            for (int c = 0; c < IIR_CH; ++c) state[c] = u_mean[c];
             size_t e_ptr = ev0;
             for (size_t i = 0; i < W; ++i) {
                 const float* up = &u[i * IIR_CH];
@@ -114,8 +121,7 @@ inline std::vector<float> compute_tiled_iir_at_events(
             }
 
             // Backward pass: add h_s^-[pos] (guard against any out-of-range position >= win_hi!)
-            const float* ulast = &u[(W - 1) * IIR_CH];
-            for (int c = 0; c < IIR_CH; ++c) state[c] = ulast[c];
+            for (int c = 0; c < IIR_CH; ++c) state[c] = u_mean[c];
             size_t r_ptr = ev1;
             while (r_ptr > ev0 && positions[r_ptr - 1] >= win_hi) --r_ptr;
             for (size_t i = W; i-- > 0;) {

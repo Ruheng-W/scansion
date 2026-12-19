@@ -449,6 +449,9 @@ static void write_gff3(const std::string& path, const std::vector<PredictedGene>
             }
         }
         for (size_t k = 0; k < g.exons.size(); ++k) {
+            out << g.chrom << "\tSCANSION\texon\t" << (g.exons[k].first + 1) << "\t" << g.exons[k].second << "\t"
+                << std::fixed << std::setprecision(2) << g.score_nats << "\t" << g.strand << "\t.\t"
+                << "ID=" << tid << ".exon" << (k + 1) << ";Parent=" << tid << "\n";
             out << g.chrom << "\tSCANSION\tCDS\t" << (g.exons[k].first + 1) << "\t" << g.exons[k].second << "\t"
                 << std::fixed << std::setprecision(2) << g.score_nats << "\t" << g.strand << "\t" << phases[k] << "\t"
                 << "ID=" << tid << ".cds" << (k + 1) << ";Parent=" << tid << "\n";
@@ -536,7 +539,8 @@ int main(int argc, char** argv) {
                << "  \"n_genes_decoy\": " << d.n_genes_decoy << ",\n"
                << "  \"fdr_score_threshold\": " << d.fdr_score_threshold << ",\n"
                << "  \"n_genes_final\": " << d.n_genes_final << ",\n"
-               << "  \"wall_sec\": " << d.wall_sec << "\n"
+               << "  \"wall_sec\": " << d.wall_sec << ",\n"
+               << "  \"termination_reason\": \"" << d.termination_reason << "\"\n"
                << "}\n";
         }
         return 0;

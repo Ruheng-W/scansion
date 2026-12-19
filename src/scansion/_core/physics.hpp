@@ -357,28 +357,53 @@ inline std::vector<uint8_t> slice_strand_mask(const std::vector<uint8_t>& mask_f
 // ============================================================================
 // 6. Causal Short-Period Tandem Repeat Predictor (computed per tile -> 0 B/bp persistent!)
 // ============================================================================
-inline std::vector<float> compute_tandem_logp(const std::vector<uint8_t>& seq) {
+inline float tandem_q_threshold(float p_match, float alpha = 1.0f / 18.0f) noexcept {
+    // Variance-matched Bernoulli-EMA coincidence threshold: reproduces 0.58 at uniform
+    // p_match = 0.25 and scales smoothly via p_match + z * sqrt(p_match*(1-p_match)*alpha/(2-alpha))
+    // under skewed base composition (sum_b p_0(b)^2 >= 0.25 on the 4-simplex).
+    const float pm = std::clamp(p_match, 0.25f, 0.92f);
+    const float z_thr = (0.58f - 0.25f) / std::sqrt(0.25f * 0.75f * alpha / (2.0f - alpha));
+    const float sd = std::sqrt(pm * (1.0f - pm) * alpha / (2.0f - alpha));
+    return std::clamp(pm + z_thr * sd, 0.58f, 0.94f);
+}
+
+inline std::vector<float> compute_tandem_logp(
+    const std::vector<uint8_t>& seq,
+    const std::vector<uint8_t>* gc_bin = nullptr,
+    const std::vector<float>* bin_p_match = nullptr
+) {
     const size_t L = seq.size();
     std::vector<float> logp(L, -12.0f);
     if (L < 16) return logp;
 
     constexpr int PMAX = 12;
     constexpr float ALPHA = 1.0f / 18.0f;
+    const bool use_comp = (gc_bin != nullptr && gc_bin->size() == L && bin_p_match != nullptr && !bin_p_match->empty());
+    const size_t nb = use_comp ? bin_p_match->size() : 0;
+    std::vector<float> bin_thr(nb, 0.58f);
+    for (size_t g = 0; g < nb; ++g) bin_thr[g] = tandem_q_threshold((*bin_p_match)[g], ALPHA);
+    auto get_pm_thr = [&](size_t i) noexcept -> std::pair<float, float> {
+        if (!use_comp) return {0.25f, 0.58f};
+        size_t g = std::min<size_t>((*gc_bin)[i], nb - 1);
+        return {std::clamp((*bin_p_match)[g], 0.25f, 0.92f), bin_thr[g]};
+    };
+
     std::array<float, PMAX + 1> q{};
-    q.fill(0.25f);
+    q.fill(get_pm_thr(0).first);
 
     for (size_t i = 0; i < L; ++i) {
         uint8_t b = seq[i];
-        if (b >= 4) { q.fill(0.25f); logp[i] = -12.0f; continue; }
-        float best_q = 0.25f;
+        auto [pm_bg, q_thr] = get_pm_thr(i);
+        if (b >= 4) { q.fill(pm_bg); logp[i] = -12.0f; continue; }
+        float best_q = pm_bg;
         int best_p = 0;
         for (int p = 1; p <= PMAX; ++p) {
             if (i >= size_t(p) && seq[i - p] < 4) {
                 if (q[p] > best_q) { best_q = q[p]; best_p = p; }
             }
         }
-        if (best_p > 0 && best_q > 0.58f) {
-            float pm = std::clamp(best_q, 0.58f, 0.96f);
+        if (best_p > 0 && best_q > q_thr) {
+            float pm = std::clamp(best_q, q_thr, 0.995f);
             bool match = (seq[i] == seq[i - best_p]);
             logp[i] = std::log(match ? pm : ((1.0f - pm) / 3.0f));
         } else {
@@ -421,6 +446,30 @@ struct AdaptiveRepeatCounter {
     std::array<int, 26> thr_by_gc{};
     int ploidy_floor = 6;
     std::vector<uint8_t> sketch; // 3 * 2^27 = 402,653,184 bytes (freed immediately after mask build)
+
+    // Normalized dinucleotide Shannon entropy h2 in [0, 1] (RC-invariant: each dinucleotide maps bijectively to its RC).
+    static inline float dinuc_entropy_norm(uint64_t kmer, int kk) noexcept {
+        const int n = kk - 1;
+        if (n <= 1 || n > 20) return 0.0f;
+        uint8_t c[16] = {};
+        for (int i = 0; i < n; ++i) ++c[(kmer >> (2 * i)) & 15u];
+        static constexpr float CLOGC[21] = {
+            0.0f, 0.0f, 1.3862944f, 3.2958369f, 5.5451774f, 8.0471896f, 10.7505568f,
+            13.6213710f, 16.6355323f, 19.7750212f, 23.0258509f, 26.3768480f, 29.8188798f,
+            33.3443416f, 36.9468026f, 40.6207530f, 44.3614196f, 48.1646268f, 52.0266916f,
+            55.9443406f, 59.9146455f
+        };
+        float sum_cl = 0.0f;
+        for (int i = 0; i < 16; ++i) sum_cl += CLOGC[c[i]];
+        const float h = std::log(float(n)) - sum_cl / float(n);
+        // Normalize by expected dinucleotide entropy under independent Binomial(n, 1/16) counts
+        // E[H_2] = log(n) - (16/n) * sum_{c=2}^n C(n,c) (1/16)^c (15/16)^(n-c) c log c,
+        // so typical complex dispersed repeats saturate near 1.0 without birthday-paradox bias.
+        static constexpr float E_UNIF_H2[21] = {
+            1.00000f, 1.00000f, 0.64983f, 1.01309f, 1.25966f, 1.44273f, 1.58598f, 1.70203f, 1.79840f, 1.87991f, 1.94987f, 2.01062f, 2.06388f, 2.11095f, 2.15284f, 2.19034f, 2.22408f, 2.25460f, 2.28230f, 2.30754f, 2.33062f
+        };
+        return std::clamp(h / E_UNIF_H2[n], 0.0f, 1.0f);
+    }
 
     static inline uint64_t mix64(uint64_t x) noexcept {
         x += 0x9e3779b97f4a7c15ULL;
@@ -571,7 +620,7 @@ struct AdaptiveRepeatCounter {
         if (hi <= lo || lo >= mask.size()) return 0.0f;
         hi = std::min(hi, mask.size());
         size_t cnt = 0;
-        for (size_t i = lo; i < hi; ++i) cnt += mask[i];
+        for (size_t i = lo; i < hi; ++i) cnt += (mask[i] & 1u);
         return float(cnt) / float(hi - lo);
     }
 
@@ -628,6 +677,60 @@ struct AdaptiveRepeatCounter {
                 size_t lo = (hits[i] > half_k) ? (hits[i] - half_k) : 0;
                 size_t hi = std::min(L, size_t(hits[j - 1]) + half_k + 1);
                 for (size_t p = lo; p < hi; ++p) mask[p] = 1;
+            }
+            i = j;
+        }
+        return mask;
+    }
+
+    // Packed 1 B/bp repeat mask (zero extra persistent RAM): bit 0 matches build_repeat_mask() exactly
+    // (run-closed dispersed repeat flag), and bits 1..7 store the quantized cluster-mean normalized
+    // dinucleotide Shannon entropy h2 in [0..127].
+    std::vector<uint8_t> build_repeat_code(const std::vector<uint8_t>& seq) const {
+        const size_t L = seq.size();
+        std::vector<uint8_t> mask(L, 0);
+        if (L < size_t(k + 16)) return mask;
+        const int shift_rev = 2 * (k - 1);
+        const size_t half_k = size_t(k / 2);
+        std::vector<uint32_t> hits;
+        std::vector<uint8_t> hh2;
+        hits.reserve(L / 16 + 64);
+        hh2.reserve(L / 16 + 64);
+        uint64_t fwd = 0, rev = 0;
+        int valid = 0, gc_win = 0;
+        for (size_t i = 0; i < L; ++i) {
+            uint8_t b = seq[i];
+            if (b >= 4) { valid = 0; fwd = 0; rev = 0; gc_win = 0; continue; }
+            if (valid >= k) {
+                uint8_t old_b = seq[i - size_t(k)];
+                if (old_b == 1 || old_b == 2) --gc_win;
+            }
+            if (b == 1 || b == 2) ++gc_win;
+            fwd = ((fwd << 2) | uint64_t(b)) & k_mask;
+            rev = (rev >> 2) | (uint64_t(3u - b) << shift_rev);
+            if (++valid >= k) {
+                uint64_t can = (fwd < rev) ? fwd : rev;
+                uint8_t cnt = query_count(can);
+                if (cnt >= uint8_t(thr_by_gc[gc_win])) {
+                    hits.push_back(uint32_t(i - half_k));
+                    float h2 = dinuc_entropy_norm(can, k);
+                    hh2.push_back(uint8_t(std::clamp(int(std::lround(h2 * 127.0f)), 0, 127)));
+                }
+            }
+        }
+        const uint32_t bridge_gap = uint32_t(std::max<size_t>(36, 8 * sample_stride));
+        size_t i = 0;
+        while (i < hits.size()) {
+            size_t j = i + 1;
+            while (j < hits.size() && hits[j] - hits[j - 1] <= bridge_gap) ++j;
+            if (j - i >= 4) {
+                uint64_t hsum = 0;
+                for (size_t t = i; t < j; ++t) hsum += hh2[t];
+                uint8_t havg = uint8_t(std::clamp<uint64_t>(hsum / uint64_t(j - i), 0, 127));
+                uint8_t code = uint8_t(1u | (havg << 1));
+                size_t lo = (hits[i] > half_k) ? (hits[i] - half_k) : 0;
+                size_t hi = std::min(L, size_t(hits[j - 1]) + half_k + 1);
+                for (size_t p = lo; p < hi; ++p) mask[p] = code;
             }
             i = j;
         }

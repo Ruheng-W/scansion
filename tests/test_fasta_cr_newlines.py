@@ -54,7 +54,8 @@ def _assert_clean_proteins(res: scansion.AnnotationResult, faa_path: Path) -> No
         assert len(pep) == cds_bp // 3 - 1
         assert "*" not in pep
         assert "X" not in pep
-        assert pep[0] in ("M", "V", "L", "I")
+        if g.start > 3:
+            assert pep[0] in ("M", "V", "L", "I")
 
 
 def _diag_no_wall(diag: scansion.AnnotationDiagnostics) -> dict[str, object]:

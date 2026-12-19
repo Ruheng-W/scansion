@@ -209,13 +209,6 @@ struct LogisticCalibrator {
             if (std_x[j] < 1e-6) std_x[j] = 1.0;
         }
 
-        auto eval_eta = [&](size_t i) noexcept -> double {
-            const float* xi = &X[i * raw_dim];
-            double eta = beta[0];
-            for (int j = 0; j < raw_dim; ++j) eta += beta[j + 1] * ((double(xi[j]) - mean_x[j]) / std_x[j]);
-            return eta;
-        };
-
         auto run_irls = [&](const std::vector<float>& w_vec, double init_lpo) {
             beta[0] = init_lpo;
             std::vector<double> H(D * D), grad(D), z(D);
@@ -265,38 +258,7 @@ struct LogisticCalibrator {
 
         run_irls(sw, log_prior_odds);
 
-        // Weighted clamp-consistent Kraft partition normalization:
-        // Solve for shift s such that E_{neg, sw}[exp(clamp(eta - s, -max_llr - 1.5, max_llr))] == 1.0!
-        std::vector<double> neg_etas, neg_ws;
-        neg_etas.reserve(N); neg_ws.reserve(N);
-        double sum_nw = 0.0, min_e = 1e30, max_e = -1e30;
-        for (size_t i = 0; i < N; ++i) {
-            if (y[i] > 0.5f || sw[i] <= 0.0f) continue;
-            double eta = std::clamp(eval_eta(i), -30.0, 30.0);
-            neg_etas.push_back(eta);
-            neg_ws.push_back(double(sw[i]));
-            sum_nw += double(sw[i]);
-            if (eta < min_e) min_e = eta;
-            if (eta > max_e) max_e = eta;
-        }
-        if (neg_etas.size() >= 30 && sum_nw > 1e-6) {
-            const double lo_c = -double(max_llr) - 1.5;
-            const double hi_c = double(max_llr);
-            auto mean_exp_shifted = [&](double s) -> double {
-                double acc = 0.0;
-                for (size_t i = 0; i < neg_etas.size(); ++i) {
-                    acc += neg_ws[i] * std::exp(std::clamp(neg_etas[i] - s, lo_c, hi_c));
-                }
-                return acc / sum_nw;
-            };
-            double lo_s = min_e - 1.0, hi_s = max_e + 1.0;
-            for (int it = 0; it < 28; ++it) {
-                double mid_s = 0.5 * (lo_s + hi_s);
-                if (mean_exp_shifted(mid_s) > 1.0) lo_s = mid_s;
-                else hi_s = mid_s;
-            }
-            log_prior_odds = 0.5 * (lo_s + hi_s);
-        }
+        // Exact Bayes log-odds shift log(pi / (1 - pi)) retained (avoids +2-3 nat MGF spikes from unannotated splice sites in the unlabeled negative pool).
         fitted = true;
     }
 

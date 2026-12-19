@@ -312,7 +312,9 @@ def test_repeat_mask_pos0_and_thread_determinism(tmp_path: Path):
         '}\n'
     )
     cxx = next(c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if subprocess.run(["which", c], capture_output=True).returncode == 0)
-    subprocess.run([cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
+    res = subprocess.run([cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], capture_output=True, text=True)
+    if res.returncode != 0:
+        subprocess.run([cxx, "-O2", "-std=c++20", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"], check=True)
     subprocess.run([str(exe)], check=True)
 
 

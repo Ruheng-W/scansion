@@ -2,6 +2,24 @@
 
 All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
 
+## v1.4.0 (2026-12-19)
+
+### Core accuracy, null calibration, and speed
+
+- **Final-pass exact Forward–Backward and joint-feature MEA decoding (`fb_mea.hpp`):** Replaces the final Viterbi pass with exact sparse-event Forward–Backward posterior decoding (`P(f) - 0.5`) over 2-state Erlang-2, geometric, and 10-term Gamma–Laplace sum-of-exponentials polymer intron kernels, probability-conservation pruning past `exon_def_flat_len()`, and an RNA-only competing non-coding track.
+- **21 of 26 *ab initio* assemblies improved (median +0.82 pp, mean +3.39 pp exon F1):** Large gains on extreme-AT and ciliate genomes (*P. falciparum* 42.1 to 65.9 exon / 25.9 to 50.7 gene F1, *D. discoideum* 32.8 to 51.0 exon / 18.2 to 38.1 gene F1, *S. lemnae* 13.0 to 39.1 exon F1, *P. persalinus* 57.6 to 62.8 exon F1, *O. trifallax* 49.5 to 52.0 exon F1), *M. musculus* chr19 (48.1 to 51.6 exon F1), *A. thaliana* chr1+2 (75.6 to 77.8 exon / 49.9 to 52.6 gene F1), and *H. sapiens* chr22 (49.6 to 50.1 exon / 7.6 to 8.5 gene F1).
+- **Zero false positives on 129 giant random-DNA controls and 54% fewer lncRNA upgrades:** Overlap-free deterministic 2-fold out-of-fold seed scoring in Stage 0 and EM eliminates the 3/86 giant-random (24–48 Mb) false positives from v1.3.0 (`0/24` standard nulls, `0/129` extended 2–48 Mb sweep). Human chr22 spliced lncRNA false upgrades drop from 26/963 (2.70%) to 12/963 (1.25%).
+- **Repeat entropy clamping, boundary calibration, and faster GRCh38:** Adds composition-aware tandem EMA thresholds, packed 7-bit cluster-mean normalized dinucleotide entropy clamping (0 extra RAM), stationary tile-mean IIR initialization (mirrored in `cuda_accel.py`), exact Bayes log-odds calibration in `LogisticCalibrator`, nested Stage-1 OOF splicing selection, and same-scale FDR ranking. Full 3.1 Gb human GRCh38 runs 1.29x faster (345.0 s vs 446.2 s, 16 threads) at 14.55 GiB peak RSS.
+
+### Community contributions and diagnostics
+
+- Added `termination_reason` to the diagnostic JSON output (following feedback from `@Ruheng-W` on issue #1) and matching `exon` rows alongside `CDS` rows in `write_gff3()`.
+- Merged community I/O and format-contract improvements from `@birnayt`:
+  - Case-insensitive `.gtf`/`.gff`/`.gff3` extension handling and CRLF stripping in RNA and protein evidence loaders (PR #4).
+  - Python `scansion.io` FASTA naming, duplicate-header, empty/headerless contig, and U/IUPAC translation parity with `scansion-core` (PR #3).
+  - Case-insensitive `.gz` FASTA handling in `scansion.annotate()` and ASCII sequence-line whitespace trimming parity between C++ and Python (PR #5).
+  - 64 KiB chunked binary FASTA reader splitting on LF, CRLF, or lone CR in `scansion-core` for full universal-newline parity with Python (PR #6).
+
 ## v1.3.0 (2026-12-17)
 
 - Improved 31 of 34 *ab initio* metrics over v1.2.0: all 14 standard eukaryotic assemblies + whole *A. thaliana* (`35.3 -> 51.2` gene F1), all 7/7 prokaryotes (`70.3–91.2` gene F1), all 4/4 bacterial+plasmid genomes (`+6.9` to `+13.9 pp` plasmid CDS), and *O. trifallax* (`9.1 -> 49.5` exon / `0.0 -> 60.2` intron F1).

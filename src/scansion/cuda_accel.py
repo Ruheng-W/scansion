@@ -55,16 +55,17 @@ def compute_tiled_iir_cpu_reference(
     if L == 0 or M == 0:
         return out
     u64 = u.astype(np.float64)
+    u_mean = u64.mean(axis=0)
     for s, tau in enumerate(IIR_TAUS):
         alpha = 1.0 - math.exp(-1.0 / tau)
         om = 1.0 - alpha
         hf = np.empty_like(u64)
         hb = np.empty_like(u64)
-        st = u64[0].copy()
+        st = u_mean.copy()
         for i in range(L):
             st = om * st + alpha * u64[i]
             hf[i] = st
-        st = u64[L - 1].copy()
+        st = u_mean.copy()
         for i in range(L - 1, -1, -1):
             st = om * st + alpha * u64[i]
             hb[i] = st
@@ -118,8 +119,9 @@ def compute_tiled_iir_cuda(
         idx_k = torch.arange(W, device=device, dtype=torch.float64)
 
         tile_feats = torch.empty((local_pos.shape[0], IIR_SCALES * IIR_CH), device=device, dtype=torch.float32)
-        u0 = u_t[:, 0:1]
-        u_last = u_t[:, -1:]
+        u_mean_t = u_t.mean(dim=-1, keepdim=True)
+        u0 = u_mean_t
+        u_last = u_mean_t
 
         for s, tau in enumerate(IIR_TAUS):
             alpha = 1.0 - math.exp(-1.0 / tau)

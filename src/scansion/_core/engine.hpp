@@ -6,6 +6,7 @@
 #include "boundary.hpp"
 #include "evidence.hpp"
 #include "intron_dp.hpp"
+#include "fb_mea.hpp"
 #include <algorithm>
 #ifdef _OPENMP
 #include <omp.h>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <iostream>
 #include <numeric>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,6 +57,7 @@ struct EngineDiagnostics {
     size_t n_genes_decoy = 0;
     size_t n_genes_final = 0;
     double wall_sec = 0.0;
+    std::string termination_reason = "ok";
 };
 
 struct AnnotateOutput {
@@ -782,7 +785,10 @@ inline void fit_boundary_models_from_genes(
                 std::vector<uint32_t> pos_vec(cand.size());
                 for (size_t k = 0; k < cand.size(); ++k) pos_vec[k] = cand[k].first;
 
-                std::vector<float> rcov_tmp = ev.rasterize_rna_cov(0, L);
+                (void)ev;
+                // Keep boundary-calibrator IIR DNA-only for exact target-decoy exchangeability
+                // (shuffled decoys carry zero RNA coverage); RNA enters via calibrated splice junctions.
+                std::vector<float> rcov_tmp;
                 const std::vector<float>* rcov = rcov_tmp.empty() ? nullptr : &rcov_tmp;
                 auto iir = compute_tiled_iir_at_events(seq, pos_vec, rcov);
 
@@ -1060,7 +1066,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     }
     diag.total_bp = total_bp;
     diag.mean_gc = (total_acgt > 0) ? (double(total_gc) / double(total_acgt)) : 0.5;
-    if (total_acgt < 150) return out;
+    if (total_acgt < 150) { diag.termination_reason = "short_input"; return out; }
 
     // 0. Global Two-Group Empirical-Bayes RNA Junction Calibration (calibrated once globally)
     bool any_rna = false, any_prot = false;
@@ -1123,7 +1129,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         rep_counter.finalize_threshold(seq_ptrs);
         #pragma omp parallel for schedule(dynamic, 1)
         for (size_t i = 0; i < NC; ++i) {
-            drep_plus[i] = rep_counter.build_repeat_mask(contigs[i].seq);
+            drep_plus[i] = rep_counter.build_repeat_code(contigs[i].seq);
         }
     } // 384 MB AdaptiveRepeatCounter freed immediately!
 
@@ -1138,29 +1144,72 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     calibrate_physics_baselines(contigs, bnd);
 
     // 2. Stage 0 + Automatic Genetic Code Selection (Table 1/11 vs Table 4 vs Table 6 via OOF Coding Gain!)
+    // Overlap-free, contig-order-invariant 2-fold out-of-fold coding gain:
+    // Greedy longest-first interval deduplication across both strands per contig prevents nested
+    // or overlapping exon/ORF seeds (e.g. a shared acceptor paired with adjacent donors) from
+    // leaking identical codons across train and test folds when alternating fold assignment.
     auto eval_oof_for_seeds = [&](
+        const std::vector<ContigInput>& ctgs,
+        const std::vector<LocalGCField>& gcf,
         const std::vector<SeedSegment>& sds,
         const BackgroundModel& bg_cand,
         const GeneticCode& gc_cand
     ) -> double {
         if (sds.size() < 2) return 0.0;
+        struct SeedIv { size_t ci; uint32_t fs, fe; size_t idx; };
+        std::vector<SeedIv> items;
+        items.reserve(sds.size());
+        for (size_t i = 0; i < sds.size(); ++i) {
+            const auto& sd = sds[i];
+            const size_t L = ctgs[sd.contig_idx].seq.size();
+            if (sd.end <= sd.start || sd.end > L) continue;
+            uint32_t fs = sd.is_minus ? uint32_t(L - sd.end) : sd.start;
+            uint32_t fe = sd.is_minus ? uint32_t(L - sd.start) : sd.end;
+            items.push_back({sd.contig_idx, fs, fe, i});
+        }
+        std::sort(items.begin(), items.end(), [&](const SeedIv& a, const SeedIv& b) {
+            if (a.ci != b.ci) return a.ci < b.ci;
+            uint32_t la = a.fe - a.fs, lb = b.fe - b.fs;
+            if (la != lb) return la > lb;
+            if (a.fs != b.fs) return a.fs < b.fs;
+            return sds[a.idx].is_minus < sds[b.idx].is_minus;
+        });
+        std::vector<SeedIv> kept;
+        kept.reserve(items.size());
+        size_t cur_ci = SIZE_MAX;
+        std::set<std::pair<uint32_t, uint32_t>> used;
+        for (const auto& it : items) {
+            if (it.ci != cur_ci) { cur_ci = it.ci; used.clear(); }
+            auto ub = used.lower_bound({it.fs, 0});
+            bool ov = (ub != used.end() && ub->first < it.fe);
+            if (!ov && ub != used.begin() && std::prev(ub)->second > it.fs) ov = true;
+            if (!ov) { used.insert({it.fs, it.fe}); kept.push_back(it); }
+        }
+        if (kept.size() < 2) return 0.0;
+        std::sort(kept.begin(), kept.end(), [&](const SeedIv& a, const SeedIv& b) {
+            if (ctgs[a.ci].name != ctgs[b.ci].name) return ctgs[a.ci].name < ctgs[b.ci].name;
+            if (a.fs != b.fs) return a.fs < b.fs;
+            if (a.fe != b.fe) return a.fe < b.fe;
+            if (sds[a.idx].is_minus != sds[b.idx].is_minus) return sds[a.idx].is_minus < sds[b.idx].is_minus;
+            return a.ci < b.ci;
+        });
         CodingModel fold_cm[2];
         fold_cm[0].reset(n_gc_bins); fold_cm[1].reset(n_gc_bins);
-        for (size_t r = 0; r < sds.size(); ++r) {
-            const auto& sd = sds[r];
-            auto sl = slice_strand_seq(contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
-            auto gb = slice_strand_gc_bin(gc_plus[sd.contig_idx], sd.is_minus, sd.start, sd.end);
+        for (size_t r = 0; r < kept.size(); ++r) {
+            const auto& sd = sds[kept[r].idx];
+            auto sl = slice_strand_seq(ctgs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
+            auto gb = slice_strand_gc_bin(gcf[sd.contig_idx], sd.is_minus, sd.start, sd.end);
             if (sl.size() >= 6) fold_cm[r & 1].add_coding_segment(sl.data(), gb.data(), 0, sl.size(), sd.weight, gc_cand);
         }
         fold_cm[0].finalize(bg_cand, gc_cand);
         fold_cm[1].finalize(bg_cand, gc_cand);
         double gain = 0.0;
-        for (size_t r = 0; r < sds.size(); ++r) {
-            const auto& sd = sds[r];
+        for (size_t r = 0; r < kept.size(); ++r) {
+            const auto& sd = sds[kept[r].idx];
             int opp = 1 - int(r & 1);
             if (!fold_cm[opp].trained) continue;
-            auto sl = slice_strand_seq(contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
-            auto gb = slice_strand_gc_bin(gc_plus[sd.contig_idx], sd.is_minus, sd.start, sd.end);
+            auto sl = slice_strand_seq(ctgs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
+            auto gb = slice_strand_gc_bin(gcf[sd.contig_idx], sd.is_minus, sd.start, sd.end);
             double sc = 0.0; int prev_c = -1;
             for (size_t p = 0; p + 3 <= sl.size(); p += 3) {
                 int c = codon_idx(sl.data(), p);
@@ -1301,7 +1350,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     BackgroundModel bg;
     bg.fit(seq_ptrs, gc_plus, n_gc_bins, gcode);
     auto [seeds, n_exon_seeds] = extract_stage0_seeds(contigs, gc_plus, bg, drep_plus, bnd, total_acgt, gcode, cfg.fdr_q, true);
-    double oof_coding_gain = eval_oof_for_seeds(seeds, bg, gcode);
+    double oof_coding_gain = eval_oof_for_seeds(contigs, gc_plus, seeds, bg, gcode);
     diag.genetic_code = gcode.table_id;
     diag.n_stage0_seeds = seeds.size();
     diag.n_stage0_exon_seeds = n_exon_seeds;
@@ -1330,12 +1379,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         for (const auto& b : pick_blks) n_acgt_tot += b.acgt;
         for (uint64_t rep = 0; rep < 3; ++rep) {
             std::vector<ContigInput> n_contigs;
-            size_t n_bp = 0;
             for (size_t bi = 0; bi < pick_blks.size(); ++bi) {
                 const auto& b = pick_blks[bi];
                 std::vector<uint8_t> sl(contigs[b.ci].seq.begin() + b.off, contigs[b.ci].seq.begin() + b.off + b.len);
                 n_contigs.push_back({contigs[b.ci].name, euler_dinuc_shuffle(sl, 777777ULL + rep * 104729ULL + bi * 997ULL, 2000), {}, {}});
-                n_bp += b.len;
             }
             if (!n_contigs.empty() && n_acgt_tot > 0) {
                 size_t NNC = n_contigs.size();
@@ -1345,36 +1392,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     n_gp[i] = compute_local_gc_bins_from_edges(n_contigs[i].seq, gc_plus[0].bin_edges, n_gc_bins);
                     n_drep_p[i].assign(n_contigs[i].seq.size(), 0);
                 }
-                auto [n_seeds, _nex] = extract_stage0_seeds(n_contigs, n_gp, bg, n_drep_p, bnd, n_bp, gcode, cfg.fdr_q);
+                auto [n_seeds, _nex] = extract_stage0_seeds(n_contigs, n_gp, bg, n_drep_p, bnd, total_acgt, gcode, cfg.fdr_q);
+                (void)_nex;
                 if (n_seeds.size() >= 2) {
-                    CodingModel ncm[2];
-                    ncm[0].reset(n_gc_bins); ncm[1].reset(n_gc_bins);
-                    for (size_t r = 0; r < n_seeds.size(); ++r) {
-                        const auto& sd = n_seeds[r];
-                        auto sl = slice_strand_seq(n_contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
-                        auto gb = slice_strand_gc_bin(n_gp[sd.contig_idx], sd.is_minus, sd.start, sd.end);
-                        if (sl.size() >= 6) ncm[r & 1].add_coding_segment(sl.data(), gb.data(), 0, sl.size(), sd.weight, gcode);
-                    }
-                    ncm[0].finalize(bg, gcode); ncm[1].finalize(bg, gcode);
-                    double raw_null = 0.0;
-                    for (size_t r = 0; r < n_seeds.size(); ++r) {
-                        const auto& sd = n_seeds[r];
-                        int opp = 1 - int(r & 1);
-                        if (!ncm[opp].trained) continue;
-                        auto sl = slice_strand_seq(n_contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
-                        auto gb = slice_strand_gc_bin(n_gp[sd.contig_idx], sd.is_minus, sd.start, sd.end);
-                        double sc = 0.0; int prev_c = -1;
-                        for (size_t p = 0; p + 3 <= sl.size(); p += 3) {
-                            int c = codon_idx(sl.data(), p);
-                            if (c < 0 || is_stop_idx(c, gcode)) { prev_c = -1; continue; }
-                            int g = std::min<int>(gb[p], n_gc_bins - 1);
-                            int pb = (p > 0 && sl[p - 1] < 4) ? int(sl[p - 1]) : (c & 3);
-                            double l_cds_c = (prev_c >= 0) ? double(ncm[opp].log_p_cds[g][prev_c * 64 + c]) : double(ncm[opp].log_p_cds_marg[g][c]);
-                            sc += double(ncm[opp].neg_log_surv[g][pb]) + l_cds_c - double(ncm[opp].log_p0_sense[g][pb][c]);
-                            prev_c = c;
-                        }
-                        raw_null += sc;
-                    }
+                    double raw_null = eval_oof_for_seeds(n_contigs, n_gp, n_seeds, bg, gcode);
                     if (raw_null > 0.0) {
                         double scaled = raw_null * std::max(1.0, double(total_acgt) / double(n_acgt_tot));
                         if (scaled > oof_null_gain) oof_null_gain = scaled;
@@ -1387,6 +1408,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     const double global_kraft_bound = 2.0 * (std::log(std::max(1000.0, 2.0 * double(total_acgt))) + std::log(1.0 / std::max(1e-6, cfg.fwer_alpha)));
     if (oof_coding_gain < global_kraft_bound && !any_rna && !any_prot) {
         diag.fdr_score_threshold = -1.0;
+        diag.termination_reason = "below_stage0_oof_kraft";
         diag.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return out;
     }
@@ -1397,18 +1419,21 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         double est_nc_f = std::clamp((double(total_acgt) - 0.65 * double(s0_bp)) / std::max(1.0, double(total_acgt)), 0.0, 1.0);
         bg.update_w5(est_nc_f, gcode);
     }
+    bool has_global_coding = (oof_coding_gain >= global_kraft_bound);
     CodingModel cod_model;
     cod_model.reset(n_gc_bins);
-    for (const auto& sd : seeds) {
-        auto sl = slice_strand_seq(contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
-        auto gb = slice_strand_gc_bin(gc_plus[sd.contig_idx], sd.is_minus, sd.start, sd.end);
-        if (sl.size() >= 6) cod_model.add_coding_segment(sl.data(), gb.data(), 0, sl.size(), sd.weight, gcode);
+    if (has_global_coding) {
+        for (const auto& sd : seeds) {
+            auto sl = slice_strand_seq(contigs[sd.contig_idx].seq, sd.is_minus, sd.start, sd.end);
+            auto gb = slice_strand_gc_bin(gc_plus[sd.contig_idx], sd.is_minus, sd.start, sd.end);
+            if (sl.size() >= 6) cod_model.add_coding_segment(sl.data(), gb.data(), 0, sl.size(), sd.weight, gcode);
+        }
     }
     cod_model.finalize(bg, gcode);
 
     // Bootstrap start/stop WAMs from ORF seeds
     bool majority_exon_seeds = (n_exon_seeds * 2 > seeds.size());
-    for (const auto& sd : seeds) {
+    if (has_global_coding) for (const auto& sd : seeds) {
         if (sd.is_internal_exon) continue;
         const size_t L = contigs[sd.contig_idx].seq.size();
         if (sd.has_start_codon && sd.start >= 40 && sd.start + 40 < L) {
@@ -1461,10 +1486,17 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         const BoundarySuite& bs,
         const IntronModel& im_use,
         bool allow_ov,
-        bool use_iir
+        bool use_iir,
+        bool use_mea = false
     ) -> std::pair<std::vector<PredictedGene>, double> {
         std::vector<std::vector<PredictedGene>> per_task(tasks.size());
         std::vector<double> per_sc(tasks.size(), 0.0);
+        SOEIntronKernel kn_shared;
+        const SOEIntronKernel* kn_ptr = nullptr;
+        if (use_mea && im_use.enabled && bs.donor_cal.fitted && bs.acc_cal.fitted) {
+            kn_shared.init(im_use);
+            kn_ptr = &kn_shared;
+        }
 
         #pragma omp parallel for schedule(dynamic, 1)
         for (size_t ti = 0; ti < tasks.size(); ++ti) {
@@ -1478,11 +1510,12 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             wgc.n_bins = n_gc_bins;
             wgc.gc_bin = slice_strand_gc_bin(gc_plus[tk.ci], tk.is_minus, tk.win_lo, tk.win_hi);
             std::vector<uint8_t> wdm = slice_strand_mask(drep_plus[tk.ci], tk.is_minus, tk.win_lo, tk.win_hi);
-            std::vector<float> wtan = compute_tandem_logp(wseq);
+            const auto wbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+            std::vector<float> wtan = compute_tandem_logp(wseq, &wgc.gc_bin, &wbpm);
 
             // Rasterize RNA coverage & protein codon LLs strictly for this tile (0 B/bp persistent!)
             StrandEvidence wev;
-            wev.rna_cov = full_ev.rasterize_rna_cov(tk.win_lo, tk.win_hi);
+            // Boundary-calibrator IIR stays DNA-only to match Stage-3 shuffled decoys; RNA enters via junctions.
             for (const auto& j : full_ev.rna_juncs) {
                 if (j.donor >= tk.win_lo && j.acceptor + 2 <= tk.win_hi) {
                     wev.rna_juncs.push_back({uint32_t(j.donor - tk.win_lo), uint32_t(j.acceptor - tk.win_lo), j.count, j.log_bf});
@@ -1503,10 +1536,15 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             auto events = extract_sparse_events(wseq, bs, wev, im_use.enabled, bs.allow_alt_starts, use_iir, gcode);
             bool p5 = cfg.allow_partial && (tk.win_lo == 0);
             bool p3 = cfg.allow_partial && (tk.win_hi == full_L);
-            auto dres = decode_strand_exact(
-                contigs[tk.ci].name, '+', wseq, pref, bs, im_use, wev, events, allow_ov, p5, p3, gcode,
-                wgc.gc_bin.data(), &bg.neg_log_p0_ag
-            );
+            auto dres = (kn_ptr != nullptr)
+                ? decode_strand_fb_mea(
+                    contigs[tk.ci].name, '+', wseq, pref, im_use, wev, events, p5, p3, gcode,
+                    wgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_ptr
+                )
+                : decode_strand_exact(
+                    contigs[tk.ci].name, '+', wseq, pref, bs, im_use, wev, events, allow_ov, p5, p3, gcode,
+                    wgc.gc_bin.data(), &bg.neg_log_p0_ag
+                );
             per_sc[ti] = dres.total_score_nats;
             const bool is_full = (tk.win_lo == 0 && tk.win_hi == full_L);
             for (auto& g : dres.genes) {
@@ -1656,10 +1694,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         auto [fold_a, fold_b] = build_probe_folds();
         if (!fold_a.empty() && !fold_b.empty()) {
             BoundarySuite bnd0 = bnd;
-            bnd0.allow_alt_starts = true;
+            bnd0.allow_alt_starts = false;
             bnd0.use_rbs = false;
-            auto [g0_a, s0_a] = decode_tasks(fold_a, cod_model, bnd0, im, true, false);
-            auto [g0_b, s0_b] = decode_tasks(fold_b, cod_model, bnd0, im, true, false);
+            auto [g0_a, s0_a] = decode_tasks(fold_a, cod_model, bnd0, im, false, false);
+            auto [g0_b, s0_b] = decode_tasks(fold_b, cod_model, bnd0, im, false, false);
             BoundarySuite bnd0_from_a = bnd0, bnd0_from_b = bnd0;
             fit_boundary_models_from_genes(contigs, g0_a, bnd0_from_a, false, false, gcode);
             fit_boundary_models_from_genes(contigs, g0_b, bnd0_from_b, false, false, gcode);
@@ -1672,8 +1710,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             double m0_rate = std::clamp(double(g0_a.size() + g0_b.size() + 4) / std::max(1.0, 2.0 * probe_nc), 1e-6, 0.025);
             im0_oof.log_gene_init = std::clamp(std::log(m0_rate) + 4.1589, -8.5, -1.0);
             im_spliced.log_gene_init = im0_oof.log_gene_init;
-            auto [g0_b_oof, s0_b_oof] = decode_tasks(fold_b, cod_model, bnd0_from_a, im0_oof, true, false);
-            auto [g0_a_oof, s0_a_oof] = decode_tasks(fold_a, cod_model, bnd0_from_b, im0_oof, true, false);
+            auto [g0_b_oof, s0_b_oof] = decode_tasks(fold_b, cod_model, bnd0_from_a, im0_oof, false, false);
+            auto [g0_a_oof, s0_a_oof] = decode_tasks(fold_a, cod_model, bnd0_from_b, im0_oof, false, false);
             double oof_s0 = s0_a_oof + s0_b_oof;
 
             IntronModel im_exp = im_spliced;
@@ -1765,12 +1803,18 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     std::unordered_map<std::string, size_t> name_to_idx;
     for (size_t i = 0; i < NC; ++i) name_to_idx[contigs[i].name] = i;
 
+    bool ran_final_mea = false;
+    bool stopped_low_train = false;
+    bool stopped_em_oof = false;
     for (int it = 0; it < cfg.max_em_iters; ++it) {
         bool use_iir_now = (it >= 2);
-        auto [genes_it, tot_sc] = decode_tasks(em_tasks, cod_model, bnd, im, operon_ov, use_iir_now);
+        bool mea_now = (!stratified_em && splicing_on && it == cfg.max_em_iters - 1 && bnd.donor_cal.fitted && bnd.acc_cal.fitted);
+        auto [genes_it, tot_sc] = decode_tasks(em_tasks, cod_model, bnd, im, operon_ov, use_iir_now, mea_now);
+        if (mea_now) ran_final_mea = true;
         diag.em_iters_run = it + 1;
 
         auto clean_it = resolve_antisense_shadows(deduplicate_seam_overlaps(std::move(genes_it)));
+        if (mea_now) { cur_genes = std::move(clean_it); break; }
 
         // Uniform stratified decoy M-step purity calibration (up to 4 Mb, wired to cfg.fdr_q)
         double mstep_tau = 6.0;
@@ -1812,7 +1856,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     auto shuf = euler_dinuc_shuffle(sl, 99991ULL + si * 131ULL + it * 17ULL, 2000);
                     auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
                     auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
-                    auto dtan = compute_tandem_logp(dseq);
+                    const auto mbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+                    auto dtan = compute_tandem_logp(dseq, &dgc.gc_bin, &mbpm);
                     StrandEvidence eev;
                     auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtan, nullptr, nullptr, gcode);
                     auto dev = extract_sparse_events(dseq, bnd, eev, im.enabled, bnd.allow_alt_starts, use_iir_now, gcode);
@@ -1870,7 +1915,38 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             break;
         }
         prev_tot_score = tot_sc;
-        if (train_genes.size() < 10) break;
+        if (train_genes.size() < 10) { stopped_low_train = true; break; }
+        {
+            std::vector<SeedSegment> train_segs;
+            train_segs.reserve(train_genes.size() * 2);
+            for (const auto& g : train_genes) {
+                auto nit = name_to_idx.find(g.chrom);
+                if (nit == name_to_idx.end()) continue;
+                const size_t ci = nit->second;
+                const size_t L = contigs[ci].seq.size();
+                const bool is_m = (g.strand == '-');
+                size_t cum = 0;
+                if (!is_m) {
+                    for (const auto& [s, e] : g.exons) {
+                        uint32_t rem = uint32_t((3 - (cum % 3)) % 3);
+                        if (e > s + rem + 3) train_segs.push_back({ci, false, s + rem, e, 1.0, false, false});
+                        cum += (e - s);
+                    }
+                } else {
+                    for (auto rit = g.exons.rbegin(); rit != g.exons.rend(); ++rit) {
+                        uint32_t s = uint32_t(L - rit->second), e = uint32_t(L - rit->first);
+                        uint32_t rem = uint32_t((3 - (cum % 3)) % 3);
+                        if (e > s + rem + 3) train_segs.push_back({ci, true, s + rem, e, 1.0, false, false});
+                        cum += (e - s);
+                    }
+                }
+            }
+            if (eval_oof_for_seeds(contigs, gc_plus, train_segs, bg, gcode) < global_kraft_bound) {
+                has_global_coding = false;
+                stopped_em_oof = true;
+                break;
+            }
+        }
 
         // M-step 0: Update BackgroundModel on non-coding bases using 1-bit packed mask (0.125 B/bp!).
         // When stratified_em is active, mark bases outside em_tasks core windows as masked so un-decoded
@@ -2058,8 +2134,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     }
 
     // If EM ran on a stratified subsample (>150 Mb), run ONE final full-genome streaming decode pass now!
-    if (stratified_em) {
-        auto [full_genes, _fsc] = decode_tasks(all_tasks, cod_model, bnd, im, operon_ov, true);
+    if (stratified_em || (splicing_on && !ran_final_mea && bnd.donor_cal.fitted && bnd.acc_cal.fitted)) {
+        auto [full_genes, _fsc] = decode_tasks(all_tasks, cod_model, bnd, im, operon_ov, true, splicing_on);
         cur_genes = resolve_antisense_shadows(deduplicate_seam_overlaps(std::move(full_genes)));
         (void)_fsc;
     }
@@ -2092,6 +2168,12 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         for (const auto& d : dslices) decoy_bp += d.acgt;
 
         std::vector<std::vector<double>> per_dec(dslices.size() * 2);
+        SOEIntronKernel kn_dec;
+        const SOEIntronKernel* kn_dec_ptr = nullptr;
+        if (splicing_on && bnd.donor_cal.fitted && bnd.acc_cal.fitted) {
+            kn_dec.init(im);
+            kn_dec_ptr = &kn_dec;
+        }
         #pragma omp parallel for schedule(dynamic, 1)
         for (size_t ti = 0; ti < dslices.size() * 2; ++ti) {
             const auto& ds = dslices[ti / 2];
@@ -2100,11 +2182,14 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             auto shuf = euler_dinuc_shuffle(sl, 20261215ULL + ds.ci * 1337ULL + ds.off, 2000);
             auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
             auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
-            auto dtand = compute_tandem_logp(dseq);
+            const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+            auto dtand = compute_tandem_logp(dseq, &dgc.gc_bin, &dbpm);
             StrandEvidence empty_ev;
             auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode);
             auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
-            auto dres = decode_strand_exact("decoy", is_m ? '-' : '+', dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
+            auto dres = (kn_dec_ptr != nullptr)
+                ? decode_strand_fb_mea("decoy", is_m ? '-' : '+', dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_dec_ptr)
+                : decode_strand_exact("decoy", is_m ? '-' : '+', dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
             for (const auto& g : dres.genes) per_dec[ti].push_back(g.score_nats);
         }
         for (const auto& v : per_dec) decoy_scores.insert(decoy_scores.end(), v.begin(), v.end());
@@ -2112,7 +2197,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
 
     std::vector<double> real_scores;
     real_scores.reserve(cur_genes.size());
-    for (const auto& g : cur_genes) real_scores.push_back(g.score_nats);
+    for (const auto& g : cur_genes) real_scores.push_back(has_global_coding ? (g.score_nats - g.rna_evidence_nats) : g.score_nats);
     std::sort(real_scores.begin(), real_scores.end(), std::greater<double>());
     std::sort(decoy_scores.begin(), decoy_scores.end(), std::greater<double>());
 
@@ -2134,10 +2219,11 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
 
     diag.fdr_score_threshold = (tau_decoy > 1e8) ? -1.0 : tau_decoy;
 
-    const bool has_global_coding = (oof_coding_gain >= global_kraft_bound);
     for (auto& g : cur_genes) {
         if (has_global_coding) {
-            if (g.score_nats >= tau_decoy && g.coding_nats >= 4.0) {
+            // Compare ab initio + frame-aware protein score against tau_decoy (calibrated on zero-RNA decoys)
+            // so frame-blind RNA junction Bayes factors cannot bypass the coding FDR threshold.
+            if ((g.score_nats - g.rna_evidence_nats) >= tau_decoy && g.coding_nats >= 4.0) {
                 out.genes.push_back(std::move(g));
             }
         } else if (any_rna || any_prot) {
@@ -2155,6 +2241,13 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     });
 
     diag.n_genes_final = out.genes.size();
+    if (!out.genes.empty()) diag.termination_reason = "ok";
+    else if (stopped_em_oof) diag.termination_reason = "em_oof_below_kraft";
+    else if (stopped_low_train && cur_genes.empty()) diag.termination_reason = "insufficient_train_genes";
+    else if (cur_genes.empty()) diag.termination_reason = "no_raw_genes";
+    else if (!has_global_coding) diag.termination_reason = "below_stage0_oof_kraft";
+    else if (tau_decoy > 1e8) diag.termination_reason = "fdr_threshold_unmet";
+    else diag.termination_reason = "filtered_below_fdr_or_coding";
     diag.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return out;
 }

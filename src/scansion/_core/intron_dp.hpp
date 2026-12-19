@@ -94,10 +94,22 @@ struct IntronModel {
 
     // Smooth continuous Log-Normal exon-definition log-potential for internal coding exons
     // Peaks smoothly at exp(ex_mu) (~125-150 bp) and decays smoothly for ultra-short (<30 bp) & giant (>1 kb) spans.
+    static constexpr double EXON_DEF_FLOOR = -3.2;
+    static constexpr double EXON_DEF_SLOPE = 0.45;
+    static constexpr double EXON_DEF_MIN_SIGMA = 0.35;
+
     inline double exon_def_log_prior(size_t elen) const noexcept {
-        double z = (std::log(double(std::max<size_t>(3, elen))) - ex_mu) / std::max(0.35, ex_sigma);
-        // Peak 0.0 at mode exp(ex_mu), decaying smoothly to floor -3.2 in tails
-        return std::clamp(-0.45 * z * z, -3.2, 0.0);
+        double z = (std::log(double(std::max<size_t>(3, elen))) - ex_mu) / std::max(EXON_DEF_MIN_SIGMA, ex_sigma);
+        // Peak 0.0 at mode exp(ex_mu), decaying smoothly to EXON_DEF_FLOOR in tails
+        return std::clamp(-EXON_DEF_SLOPE * z * z, EXON_DEF_FLOOR, 0.0);
+    }
+
+    // Smallest exon length at which exon_def_log_prior reaches its flat EXON_DEF_FLOOR tail.
+    inline uint32_t exon_def_flat_len() const noexcept {
+        double z_cut = std::sqrt(-EXON_DEF_FLOOR / EXON_DEF_SLOPE);
+        return uint32_t(std::clamp(
+            std::ceil(std::exp(ex_mu + z_cut * std::max(EXON_DEF_MIN_SIGMA, ex_sigma))),
+            100.0, 1000000.0));
     }
 
     void fit_exon_lengths(const std::vector<int>& internal_ex_lens) {
@@ -238,6 +250,7 @@ struct PredictedGene {
     double score_nats = 0.0;
     double coding_nats = 0.0;
     double evidence_nats = 0.0;
+    double rna_evidence_nats = 0.0;
     bool partial_5p = false;
     bool partial_3p = false;
 };
@@ -949,7 +962,7 @@ inline DecodeResult decode_strand_exact(
             const uint32_t acc_exon_start = x + 2;
             const bool is_u12 = (e.subtype == 1);
             auto* bank = is_u12 ? int_bank_u12 : int_bank_u2;
-            advance_all(acc_exon_start);
+            advance_all(x);
 
             auto ev_it = (e.flags & 1) ? ev.evid_introns_by_acc.find(x) : ev.evid_introns_by_acc.end();
             double ag_norm = 2.7725887;
@@ -1101,6 +1114,10 @@ inline DecodeResult decode_strand_exact(
         } else if (n.kind == 4 && in_gene) {
             ex_start = n.pos;
             cur_g.evidence_nats += double(n.ev_contrib);
+            if (n.ev_contrib > 0.0f && !ev.rna_junc_map.empty() && n.pos >= 2 && !cur_g.exons.empty()) {
+                auto rit = ev.rna_junc_map.find(StrandEvidence::pack_pair(cur_g.exons.back().second, n.pos - 2));
+                if (rit != ev.rna_junc_map.end()) cur_g.rna_evidence_nats += std::min(double(n.ev_contrib), double(rit->second));
+            }
         } else if ((n.kind == 2 || n.kind == 6) && in_gene) {
             if (n.pos > ex_start) cur_g.exons.push_back({ex_start, n.pos});
             cur_g.partial_3p = (n.kind == 6);

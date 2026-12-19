@@ -888,15 +888,13 @@ struct CodingModel {
 
                     // Universal 2-component Kraft mixture null: P_0^univ = 0.5*P_0^Markov + 0.5*P_0^tandem
                     // Compute excess tandem compression of this codon over Markov background!
-                    double l_markov_raw = std::log(std::max(1e-12, bg.codon_p0[g][prev_b][c]));
+                    // Exact unconditioned log P_0(c | ctx) of the active Markov null (1st/5th-order blend),
+                    // preventing double-counting of log(P_0^mix / P_0^1) against rep_pen.
+                    double l_markov_raw = l_p0_sense - surv_term;
                     double l_tandem_raw = double(tandem_logp[p]) + double(tandem_logp[p + 1]) + double(tandem_logp[p + 2]);
-                    // log(0.5*exp(l_m) + 0.5*exp(l_t)) - l_m = log(0.5 + 0.5*exp(l_t - l_m))
-                    double diff = l_tandem_raw - l_markov_raw;
-                    double tandem_penalty = (diff > 20.0) ? (diff - 0.69314718056) : std::log(0.5 + 0.5 * std::exp(diff));
-                    // Note: when DNA is non-repetitive (l_t <= l_m), tandem_penalty <= 0 (at most -log 2);
-                    // to avoid giving non-repetitive DNA a spurious +log(2)/codon gift vs raw Markov, clamp >= 0!
-                    // (Exact conservative upper bound on log P_0^univ / P_0^Markov: max(0, l_t - l_m)!)
-                    double rep_pen = std::max(0.0, tandem_penalty);
+                    // Exact conservative envelope log(max(P_0^Markov, P_0^tandem) / P_0^Markov) = max(0, l_t - l_m),
+                    // preventing pure tandem repeats (e.g. (AT)_n) from earning a +log(2)/codon mixture-weight margin.
+                    double rep_pen = std::max(0.0, l_tandem_raw - l_markov_raw);
                     double cgi_pen = (!delta_nc.empty()) ? (double(delta_nc[p]) + double(delta_nc[p + 1]) + double(delta_nc[p + 2])) : 0.0;
                     ll_cds = surv_term + (l_cds_sense - l_p0_sense) - rep_pen - cgi_pen;
                 } else {
@@ -907,10 +905,28 @@ struct CodingModel {
                     ll_cds = double(neg_log_surv[g][prev_b]) * 0.5 + rny;
                 }
 
-                // De novo dispersed-repeat null suppression (Alu/B1/L1/LTR cannot earn ab initio coding excess;
-                // real protein homology via PARALLAX cleanly overrides if conserved!)
-                if (has_drep && (*dispersed_rep_mask)[p]) {
-                    ll_cds = std::min(ll_cds, -0.05);
+                // De novo dispersed-repeat null suppression (real protein homology overrides cleanly below).
+                // Scale the -0.05 coding ceiling smoothly by the codon-mean squared normalized dinucleotide
+                // Shannon entropy h2^2 (packed in bits 1..7 of dispersed_rep_mask): complex dispersed repeats
+                // (h2 -> 1) recover the full -0.05 clamp, while low-complexity tracts (h2 -> 0) avoid double-
+                // penalizing coding sequence already scored by P_0^(5) and the tandem-repeat null.
+                if (has_drep) {
+                    if (trained) {
+                        double wh_sum = 0.0;
+                        for (size_t q = 0; q < 3; ++q) {
+                            const uint8_t mv = (*dispersed_rep_mask)[p + q];
+                            if (mv & 1u) {
+                                const double h2 = double(mv >> 1) / 127.0;
+                                wh_sum += h2 * h2;
+                            }
+                        }
+                        if (wh_sum > 0.0) {
+                            const double we = wh_sum / 3.0;
+                            ll_cds = std::min(ll_cds, (1.0 - we) * ll_cds - 0.05 * we);
+                        }
+                    } else if ((*dispersed_rep_mask)[p] & 1u) {
+                        ll_cds = std::min(ll_cds, -0.05);
+                    }
                 }
                 if (has_prot) {
                     // Unified PARALLAX protein channel (weight === 1.0!)
