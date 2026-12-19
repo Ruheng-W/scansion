@@ -2,6 +2,10 @@
 
 All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
 
+## v1.4.1 (2026-12-19)
+
+- Made `BackgroundModel::fit_cgi` window tiling reverse-complement- and contig-order-invariant via regular per-contig stratified stepping (`k % stride == 0`) over symmetric window pairs, 5-word shifted `std::popcount`, and OpenMP chunked scanning (`0.78 s` at 16t vs `2.44 s` on 3.1 Gb GRCh38; *S. pombe* chr III RC Jaccard `93.45% -> 99.36%`; #2, @birnayt).
+
 ## v1.4.0 (2026-12-19)
 
 ### Core accuracy, null calibration, and speed
