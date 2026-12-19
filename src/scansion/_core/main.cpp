@@ -14,7 +14,7 @@ static inline bool is_fasta_ws(unsigned char c) noexcept {
 }
 
 static std::vector<ContigInput> read_fasta(const std::string& path) {
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Cannot open FASTA: " + path);
     std::vector<ContigInput> out;
     std::unordered_set<std::string> seen_names;
@@ -37,9 +37,8 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
         cur_seq.shrink_to_fit();
         out.push_back(std::move(c));
     };
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
+    auto process_line = [&]() {
+        if (line.empty()) return;
         if (line[0] == '>') {
             flush_contig();
             size_t p = 1;
@@ -53,11 +52,32 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
             while (s < line.size() && is_fasta_ws(static_cast<unsigned char>(line[s]))) ++s;
             size_t e = line.size();
             while (e > s && is_fasta_ws(static_cast<unsigned char>(line[e - 1]))) --e;
-            if (s == e) continue;
+            if (s == e) return;
             if (cur_name.empty()) cur_name = "contig_1";
             cur_seq.append(line, s, e - s);
         }
+    };
+    // Split on LF or CR; empty lines are ignored by process_line(), so CRLF
+    // requires no cross-buffer state.
+    std::vector<char> buf(1 << 16);
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = in.gcount();
+        if (n <= 0) break;
+        const size_t len = static_cast<size_t>(n);
+        size_t i = 0;
+        while (i < len) {
+            const size_t start = i;
+            while (i < len && buf[i] != '\n' && buf[i] != '\r') ++i;
+            line.append(buf.data() + start, i - start);
+            if (i == len) break;
+            ++i;
+            process_line();
+            line.clear();
+        }
     }
+    if (in.bad()) throw std::runtime_error("Error reading FASTA: " + path);
+    if (!line.empty()) process_line();
     flush_contig();
     return out;
 }
