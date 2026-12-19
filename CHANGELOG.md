@@ -2,6 +2,11 @@
 
 All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
 
+## v1.4.2 (2026-12-19)
+
+- Built `scansion-core` with `-fPIE -pie` (`ET_DYN`) on Linux so `auditwheel`/`patchelf` repair cannot produce a non-PIE `ET_EXEC` binary whose `PT_DYNAMIC` overlaps a read-only `PT_LOAD` page on glibc 2.39+ (fixing wheel `SIGSEGV` before `main()`; thanks @birnayt).
+- Added `CIBW_TEST_COMMAND` in `.github/workflows/publish.yml` to verify `ET_DYN` (Linux) and clean `scansion-core --help` execution before uploading wheels to PyPI.
+
 ## v1.4.1 (2026-12-19)
 
 - Made `BackgroundModel::fit_cgi` window tiling reverse-complement- and contig-order-invariant via regular per-contig stratified stepping (`k % stride == 0`) over symmetric window pairs, 5-word shifted `std::popcount`, and OpenMP chunked scanning (`0.78 s` at 16t vs `2.44 s` on 3.1 Gb GRCh38; *S. pombe* chr III RC Jaccard `93.45% -> 99.36%`; #2, @birnayt).

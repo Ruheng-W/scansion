@@ -33,6 +33,7 @@ jobs:
           CIBW_ARCHS_LINUX: x86_64
           CIBW_SKIP: "*-musllinux_* pp* *-manylinux_i686"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_TEST_COMMAND: "python -c \"import struct, subprocess, sys; from pathlib import Path; import scansion; b = Path(scansion.__file__).resolve().parent / 'bin' / 'scansion-core'; assert b.is_file(), b; assert (not sys.platform.startswith('linux')) or struct.unpack('<H', b.read_bytes()[16:18])[0] == 3, 'non-PIE'; p = subprocess.run([str(b), '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); assert p.returncode >= 0, p.returncode; print('OK', p.returncode)\""
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.os }}

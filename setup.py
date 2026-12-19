@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py as _build_py
@@ -28,6 +29,8 @@ def _compile_core(src_dir: Path, out_bin: Path) -> None:
     cxx = _find_cxx()
     main_cpp = src_dir / "main.cpp"
     flags = ["-O3", "-std=c++20", "-Wall", "-Wextra"]
+    if sys.platform.startswith("linux"):
+        flags.extend(["-fPIE", "-pie"])
     if os.environ.get("SCANSION_NATIVE", "0") == "1":
         flags.append("-march=native")
     cmd_omp = [cxx, *flags, "-fopenmp", str(main_cpp), "-o", str(out_bin), "-lm"]

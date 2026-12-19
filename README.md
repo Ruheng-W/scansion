@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.4.1) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
+SCANSION (v1.4.2) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
