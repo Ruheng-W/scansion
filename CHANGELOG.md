@@ -2,6 +2,11 @@
 
 All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
 
+## v1.4.3 (2026-12-19)
+
+- **Variance-matched Chernoff/KL tandem repeat threshold (`physics.hpp`):** Replaced the hand-anchored 0.58 Gaussian approximation and 0.94 upper clamp in `tandem_q_threshold()` with a bisected Chernoff/KL-divergence bound (`N_eff * D_KL(q || pm) = log(12 * 1e5)`, `q*(0.25) = 0.6757`, with a `0.99` numerical saturation guard). In paired 12-genome full-assembly benchmarks against v1.4.2, mean accuracy rises by +0.56 nt / +1.00 exon / +0.93 intron / +0.75 gene F1 (9/12 exon F1 and 10/12 gene F1 improved, including blind human chr21 +4.75 exon, blind *N. crassa* +3.04 exon / +3.81 gene, *S. cerevisiae* +1.75 exon / +3.33 intron / +1.35 gene, human chr22 +0.91 exon, *D. melanogaster* +0.89 exon, and blind *O. sativa* +0.75 exon / +1.50 gene; max exon dip -0.37 on *D. rerio*) while holding 0 false calls across standard, 24 Mb random, and non-coding / >=75%-identity tandem microsatellite nulls.
+- **Diagnostics parity (PR #7):** Preserved `termination_reason` in Python `AnnotationDiagnostics` (default `"unknown"`) and CLI `--diag-json` output (thanks `@birnayt`).
+
 ## v1.4.2 (2026-12-19)
 
 - Built `scansion-core` with `-fPIE -pie` (`ET_DYN`) on Linux so `auditwheel`/`patchelf` repair cannot produce a non-PIE `ET_EXEC` binary whose `PT_DYNAMIC` overlaps a read-only `PT_LOAD` page on glibc 2.39+ (fixing wheel `SIGSEGV` before `main()`; thanks @birnayt).

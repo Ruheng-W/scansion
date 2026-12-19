@@ -347,3 +347,46 @@ def test_evidence_only_and_coding_fdr_same_scale(tmp_path: Path):
         d = json.loads(dj.read_text())
         assert d["n_genes_final"] >= min_final, f"{nm}: {d}"
         assert d["fdr_score_threshold"] >= min_tau, f"{nm}: {d}"
+
+
+def test_tandem_sanov_kl_threshold_properties(tmp_path: Path):
+    """tandem_q_threshold must satisfy exact Sanov/Chernoff KL equality and strict monotonicity."""
+    import shutil
+    import pytest
+    core_dir = Path(scansion.__file__).resolve().parent / "_core"
+    cxx = next((c for c in ("x86_64-conda-linux-gnu-g++", "g++", "clang++") if shutil.which(c)), None)
+    if cxx is None:
+        pytest.skip("no C++20 compiler found")
+    src = tmp_path / "chk_sanov.cpp"
+    exe = tmp_path / "chk_sanov"
+    src.write_text(
+        '#include "physics.hpp"\n'
+        '#include <cmath>\n'
+        '#include <iostream>\n'
+        'int main() {\n'
+        '  const double alpha = 1.0 / 18.0;\n'
+        '  const double n_eff = (2.0 - alpha) / alpha;\n'
+        '  const double target = std::log(12.0 * 1.0e5);\n'
+        '  double prev = 0.0;\n'
+        '  for (double pm : {0.25, 0.30, 0.40, 0.50, 0.65, 0.80, 0.90}) {\n'
+        '    double q = double(scansion::tandem_q_threshold(float(pm), float(alpha), 12));\n'
+        '    if (!(q > pm && q <= 0.9901 && (q < 0.989 ? q > prev : q >= prev))) {\n'
+        '      std::cerr << "monotone fail pm=" << pm << " q=" << q << " prev=" << prev << "\\n";\n'
+        '      return 1;\n'
+        '    }\n'
+        '    double kl = q * std::log(q / pm) + (1.0 - q) * std::log((1.0 - q) / (1.0 - pm));\n'
+        '    if (q < 0.989 && std::abs(n_eff * kl - target) > 1e-2) {\n'
+        '      std::cerr << "sanov kl fail pm=" << pm << " n_eff*kl=" << (n_eff * kl) << " target=" << target << "\\n";\n'
+        '      return 1;\n'
+        '    }\n'
+        '    prev = q;\n'
+        '  }\n'
+        '  return 0;\n'
+        '}\n'
+    )
+    subprocess.run(
+        [cxx, "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", f"-I{core_dir}", str(src), "-o", str(exe), "-lm"],
+        check=True,
+    )
+    res = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr

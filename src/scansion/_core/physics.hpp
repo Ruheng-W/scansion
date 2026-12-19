@@ -357,14 +357,24 @@ inline std::vector<uint8_t> slice_strand_mask(const std::vector<uint8_t>& mask_f
 // ============================================================================
 // 6. Causal Short-Period Tandem Repeat Predictor (computed per tile -> 0 B/bp persistent!)
 // ============================================================================
-inline float tandem_q_threshold(float p_match, float alpha = 1.0f / 18.0f) noexcept {
-    // Variance-matched Bernoulli-EMA coincidence threshold: reproduces 0.58 at uniform
-    // p_match = 0.25 and scales smoothly via p_match + z * sqrt(p_match*(1-p_match)*alpha/(2-alpha))
-    // under skewed base composition (sum_b p_0(b)^2 >= 0.25 on the 4-simplex).
-    const float pm = std::clamp(p_match, 0.25f, 0.92f);
-    const float z_thr = (0.58f - 0.25f) / std::sqrt(0.25f * 0.75f * alpha / (2.0f - alpha));
-    const float sd = std::sqrt(pm * (1.0f - pm) * alpha / (2.0f - alpha));
-    return std::clamp(pm + z_thr * sd, 0.58f, 0.94f);
+inline float tandem_q_threshold(float p_match, float alpha = 1.0f / 18.0f, int pmax = 12) noexcept {
+    // Variance-matched Chernoff/KL-divergence threshold for a PMAX-period Bernoulli EMA
+    // with effective sample size N_eff = (2 - alpha) / alpha: solves
+    //   N_eff * D_KL(q || pm) = log(pmax * 1e5)
+    // on [pm, 0.99] via bisection (conservative ~1 false tandem trigger per 100 kb locus
+    // across all pmax periods; hi = 0.99 acts as an upper numerical saturation guard,
+    // unreachable in production where pm = 0.5*(gc^2 + (1-gc)^2) <= 0.50).
+    const double pm = std::clamp(double(p_match), 0.25, 0.92);
+    const double n_eff = (2.0 - double(alpha)) / std::max(1e-6, double(alpha));
+    const double target = std::log(double(std::max(1, pmax)) * 1.0e5) / n_eff;
+    double lo = pm, hi = 0.99;
+    for (int it = 0; it < 24; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        const double kl = mid * std::log(mid / pm) + (1.0 - mid) * std::log((1.0 - mid) / (1.0 - pm));
+        if (kl < target) lo = mid;
+        else hi = mid;
+    }
+    return float(hi);
 }
 
 inline std::vector<float> compute_tandem_logp(
@@ -380,10 +390,11 @@ inline std::vector<float> compute_tandem_logp(
     constexpr float ALPHA = 1.0f / 18.0f;
     const bool use_comp = (gc_bin != nullptr && gc_bin->size() == L && bin_p_match != nullptr && !bin_p_match->empty());
     const size_t nb = use_comp ? bin_p_match->size() : 0;
-    std::vector<float> bin_thr(nb, 0.58f);
-    for (size_t g = 0; g < nb; ++g) bin_thr[g] = tandem_q_threshold((*bin_p_match)[g], ALPHA);
+    const float unif_thr = tandem_q_threshold(0.25f, ALPHA, PMAX);
+    std::vector<float> bin_thr(nb, unif_thr);
+    for (size_t g = 0; g < nb; ++g) bin_thr[g] = tandem_q_threshold((*bin_p_match)[g], ALPHA, PMAX);
     auto get_pm_thr = [&](size_t i) noexcept -> std::pair<float, float> {
-        if (!use_comp) return {0.25f, 0.58f};
+        if (!use_comp) return {0.25f, unif_thr};
         size_t g = std::min<size_t>((*gc_bin)[i], nb - 1);
         return {std::clamp((*bin_p_match)[g], 0.25f, 0.92f), bin_thr[g]};
     };

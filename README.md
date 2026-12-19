@@ -6,9 +6,15 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.4.2) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
+SCANSION (v1.4.3) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
+
+### What's New in v1.4.3
+
+- **Variance-matched Chernoff/KL tandem threshold:** Replaces the 0.58 Gaussian tandem trigger and 0.94 clamp with a composition-exact KL-divergence bound (`N_eff * D_KL(q || pm) = log(12 * 1e5)`), reducing false tandem triggers inside coding exons.
+- **Broad accuracy lift with zero null regressions:** In paired 12-genome full-assembly benchmarks vs v1.4.2, mean accuracy rises +1.00 pp exon F1 and +0.75 pp gene F1 (blind human chr21 +4.75 exon, blind *N. crassa* +3.04/+3.81, *S. cerevisiae* +1.75/+1.35, human chr22 +0.91, *D. melanogaster* +0.89; 0 false genes on standard and tandem nulls).
+- **Diagnostic JSON parity:** `AnnotationDiagnostics` and CLI `--diag-json` now preserve `termination_reason` verbatim from `scansion-core`.
 
 ### What's New in v1.4.0
 
@@ -182,11 +188,11 @@ The first four genomes were originally held out in v1.0.0; the bottom three were
 7. **Zero tuning knobs (not strictly zero constants):** Fixed numerical and regularization constants remain inside the C++ core (listed below). Very short contigs (< 30–100 kb) with fewer than ~20 confident genes return 0 genes; one genetic code and splicing decision is applied per run, emitting one CDS isoform per locus.
 
 <details>
-<summary>Fixed internal constants (v1.4.0)</summary>
+<summary>Fixed internal constants (v1.4.3)</summary>
 
 - Minimum intron length: 25 bp; intron-open probability cap: 0.08; recent-stop operon gate: −6.0 nats.
 - 5th-order null Dirichlet shrinkage: 64 / 256 / 1024 / 4096; blend weight: squared non-coding fraction; initial seed-coverage factor: 0.65.
-- Tandem match-probability ceiling: 0.995; packed 7-bit dinucleotide entropy repeat clamp; 3-state non-coding HMM dwell: 256 bp; non-coding KL gate: 0.015 nats/bp; atypical coding KL gate: 0.02 nats/codon.
+- Tandem EMA false-trigger budget: 1 per 100 kb across 12 periods (with 0.99 saturation guard and 0.995 match-probability ceiling); packed 7-bit dinucleotide entropy repeat clamp; 3-state non-coding HMM dwell: 256 bp; non-coding KL gate: 0.015 nats/bp; atypical coding KL gate: 0.02 nats/codon.
 - Calibrator clamps: 10.0 (splice) and 9.5 (start); Plackett–Luce ridge: 40, clamp: ±3.5; FB-MEA posterior keep floor and 10-term Gamma–Laplace polymer SOE kernel; 150 Mb stratified-EM trigger.
 
 </details>
