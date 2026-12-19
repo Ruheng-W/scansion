@@ -55,6 +55,7 @@ class AnnotationDiagnostics:
     fdr_score_threshold: float = 0.0
     n_genes_final: int = 0
     wall_sec: float = 0.0
+    termination_reason: str = "unknown"
 
 
 @dataclass
