@@ -10,17 +10,29 @@ SCANSION (v1.4.3) annotates protein-coding genes directly from raw genomic FASTA
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
+
+## Known issues (1.4.3)
+
+- **False genes on non-coding sequence once the Stage-0 gate is bypassed:** Standalone 0-gene results (26 of 35 null files, plus 160 Mb dinucleotide-shuffled DNA) reflect early whole-file exit via the Stage-0 gate (`below_stage0_oof_kraft`), not decoded filtering. Once Stage 0 does not stop the run:
+  - Inside intact human `hsapiens_chr19` 0-CDS RepeatMasker LTR blocks (3.50 Mb), SCANSION 1.4.3 calls 41 false genes (11.7/Mb, 1.74% bp) vs. Helixer 0.3.8 at 1 (0.3/Mb) and AUGUSTUS 3.5.0 at 11 (3.1/Mb) (while calling fewer than AUGUSTUS on LINE 2 vs. 13, Satellite 0 vs. 24, and pseudogenes 61 vs. 78; Helixer 1, 1, 57).
+  - Spiking 500 kb dinucleotide-shuffled (`gc48`), `rmsk_line`, and `rmsk_ltr` contigs into real *F. graminearum* (`fgraminearum_full`) yields 8 (16.0/Mb), 15 (30.0/Mb), and 7 (14.0/Mb) false genes.
+  - Standalone degraded coding-period arrays trigger EM self-training false positives: `CGGCAG_div30` = 709 (85.9% bp) and `CGGCAG_div50` = 1,284 (83.6% bp) vs. Helixer 0–3 and AUGUSTUS 232–528; `CAG_div50` = 1,228 (80.9% bp) and `GAA_div50` = 601 (79.5% bp) (no incumbent run; on `CAG_div30`/`GAA_div30`, AUGUSTUS calls 496/158 and Helixer 0/0). All four drop to 0 when spiked into *F. graminearum*.
+  - Reversed (non-complemented) 5 Mb *F. graminearum* DNA yields 3,045 single-exon calls vs. AUGUSTUS 400 and Helixer 1. Standalone `degraded_real_L1_div15` sits on a Stage-0 knife-edge (original seed 91; 3 fresh seeds 0/0/0; spiked into *F. graminearum* 1).
+- **Collapse on a large fragmented high-TE plant assembly:** On fragmented maize `zmays_chr10_152mb_n50_50kb` (152.4 Mb, 3,071 contigs, N50 52.3 kb), exon F1 drops from 38.40% (intact chr10) to 4.82% (1.95% gene F1; 867 predicted genes vs. 5,598 intact), trailing Helixer 0.3.8 (39.31% exon, 22.30% gene in 407.5 s) by −34.49 pp and unmasked AUGUSTUS 3.5.0 (15.07% exon) by −10.25 pp.
+- **Splicing enabled on an intronless genome:** On intronless kinetoplastid *Leishmania major* Friedlin (`lmajor_full`, 32.9 Mb, 0 reference introns), 1.4.3 erroneously enables splicing (`splicing_enabled=True`), scoring 67.75% exon F1 / 70.06% gene F1.
+- **Contig-order and reverse-complement invariance:** Exact-gene Jaccard on the independent set is 0.9325 / 0.9240 (*F. graminearum*), 0.9806 / 0.9769 (*U. maydis*), and 0.9518 / 0.9494 (*L. major*); 3-run repeat determinism is exact (range 0.0 pp, bit-identical GFF3).
+
 ### What's New in v1.4.3
 
 - **Variance-matched Chernoff/KL tandem threshold:** Replaces the 0.58 Gaussian tandem trigger and 0.94 clamp with a composition-exact KL-divergence bound (`N_eff * D_KL(q || pm) = log(12 * 1e5)`), reducing false tandem triggers inside coding exons.
-- **Broad accuracy lift with zero false genes on standard nulls:** In paired 12-genome full-assembly benchmarks vs v1.4.2, mean accuracy rises +1.00 pp exon F1 and +0.75 pp gene F1 (blind human chr21 +4.75 exon, blind *N. crassa* +3.04/+3.81, *S. cerevisiae* +1.75/+1.35, human chr22 +0.91, *D. melanogaster* +0.89; 0 false genes on all 5 standard nulls; see Honest Limitations for degraded coding-period repeats).
+- **Broad accuracy lift with zero false genes on standard nulls:** In paired 12-genome full-assembly benchmarks vs v1.4.2, mean accuracy rises +1.00 pp exon F1 and +0.75 pp gene F1 (blind human chr21 +4.75 exon, blind *N. crassa* +3.04/+3.81, *S. cerevisiae* +1.75/+1.35, human chr22 +0.91, *D. melanogaster* +0.89; 0 false genes on all 5 standalone standard nulls via Stage-0 exit; see Known issues (1.4.3) for decoded false calls once Stage 0 is bypassed).
 - **Diagnostic JSON parity:** `AnnotationDiagnostics` and CLI `--diag-json` now preserve `termination_reason` verbatim from `scansion-core`.
 
 ### What's New in v1.4.0
 
 - **Final-pass Forward–Backward and MEA decoding:** Replaces the final Viterbi pass with exact sparse-event Forward–Backward posterior decoding and joint-feature maximum expected accuracy (`P(f) - 0.5`) using Erlang-2, geometric, and 10-term Gamma–Laplace polymer intron kernels plus an RNA-only non-coding track.
 - **Gains across 21 of 26 assemblies (median +0.8 pp, mean +3.4 pp exon F1):** Extreme-AT and ciliate eukaryotes jump sharply (*P. falciparum* 42.1 to 65.9 exon F1, *D. discoideum* 32.8 to 51.0, *S. lemnae* 13.0 to 39.1, *P. persalinus* 57.6 to 62.8, *O. trifallax* 49.5 to 52.0), alongside gains on mouse chr19 (+3.5), *A. thaliana* (+2.2), and human chr22 (+0.5).
-- **Zero false positives on giant random DNA and 54% fewer lncRNA upgrades:** Overlap-free 2-fold out-of-fold seed scoring removes all 3/86 false positives on 24–48 Mb random DNA (0/24 standard nulls, 0/129 extended 2–48 Mb sweep). Human chr22 spliced lncRNA false upgrades fall from 26/963 (2.70%) to 12/963 (1.25%).
+- **Zero false positives on giant random DNA and 54% fewer lncRNA upgrades:** Overlap-free 2-fold out-of-fold seed scoring removes all 3/86 false positives on 24–48 Mb random DNA (0/24 standalone standard nulls, 0/129 extended 2–48 Mb sweep; see Known issues for decoded repeats and spiked-in contigs). Human chr22 spliced lncRNA false upgrades fall from 26/963 (2.70%) to 12/963 (1.25%).
 - **Repeat entropy clamping and faster whole-genome decoding:** Composition-aware tandem thresholds, packed 7-bit dinucleotide entropy clamping (zero extra RAM), stationary IIR tile initialization, and exact Bayes logistic shifts lift full 3.1 Gb human GRCh38 speed 1.29x (345.0 s vs 446.2 s, 16 threads) at 14.55 GiB peak RSS.
 - **Diagnostics and community I/O hardening:** Adds `termination_reason` to diagnostic JSON, emits `exon` rows alongside `CDS` in both GFF3 and GTF, and integrates universal CR/LF/CRLF FASTA parsing, case-insensitive `.gz`/`.GTF`/`.GFF3` loading, whitespace trimming, and U/IUPAC parity (PRs #3–#6).
 
@@ -42,7 +54,7 @@ SCANSION runs one unified six-step pipeline across bacteria, archaea, fungi, inv
 2. **Stop-conditioned coding model:** A 3-periodic 2-component 5th-order dicodon coding mixture (Tables 1/11, 4, and 6) is scored against the matched 5th-order interpolated null, composition-aware tandem envelope, and strand-averaged bidirectional 3-state non-coding HMM.
 3. **Biophysical boundary potentials:** Universal Turner (2004) RNA duplex stacking affinities (U1, U11, U2 branchpoint, 16S anti-Shine-Dalgarno), WAMs (donor −1:+5 pairing, acceptor AGEZ, −36 to +6 bp start context), and stationary 8-scale bidirectional IIR gradients (3 to 6561 bp) are calibrated via exact Bayes-shifted cross-fitted IRLS and Plackett–Luce start choice.
 4. **Exact sparse event-space DP and final-pass FB-MEA:** Separate U2 (GT/GC–AG) and U12 (AT–AC) banks, 6 split-codon phase states, exact stop-bounded semi-Markov exon lists, and monotone hulls drive EM training, followed by a final-pass exact Forward–Backward MEA decoder over Erlang-2, geometric, and 10-term Gamma–Laplace polymer intron kernels.
-5. **Out-of-fold regime selection:** Overlap-free 2-fold out-of-fold seed scoring certifies genuine coding signal, stratified 4 Mb ACGT comparison selects the genetic code (Tables 1, 4, and 6), and nested spatially held-out comparison enables splicing only when intron-bearing models strictly improve held-out likelihood.
+5. **Out-of-fold regime selection:** Overlap-free 2-fold out-of-fold seed scoring certifies genuine coding signal, stratified 4 Mb ACGT comparison selects the genetic code (Tables 1, 4, and 6), and nested spatially held-out comparison decides whether to enable splicing (note: in 1.4.3 this erroneously enables splicing on intronless *L. major*; see Known issues).
 6. **Shuffled-decoy score calibration:** Length-matched Altschul–Erickson dinucleotide-shuffled decoys sampled evenly across all contigs calibrate the final score threshold against `--fdr` on a common coding-plus-boundary scale.
 
 ---
@@ -100,9 +112,32 @@ Extracted from the single whole-GRCh38 run, exon, intron, and gene F1 all rise o
 
 ---
 
-## Benchmarks (v1.4.0 vs v1.3.0, Verified Programmatically)
 
-Baselines: AUGUSTUS was run in unmasked species-trained mode (`--gff3=off`, 2.5 Mb chunks, no `--softmasking`); Prodigal 2.6.3 reports both default (table 11) and `-g 4` (table 4) on *M. genitalium*. GeneMark-ES is license-gated and was not run in this environment.
+## Independent 20-Genome Open Benchmark (v1.4.3, Audited)
+
+On 20 independent open datasets (14 eukaryotic + 6 prokaryotic/phage/plasmid; `scansion==1.4.3` from PyPI, default settings; scorer `v1.2`, gene-ID locus grouping, tie tolerance 0.5 pp, 95% bootstrap CI) against Helixer 0.3.8 (GPU H100, official lineage models), AUGUSTUS 3.5.0 (unmasked, `--stopCodonExcludedFromCDS=false`), and Prodigal 2.6.3:
+
+| Comparison (Matched Denominator) | Paired N | W / T / L | SCANSION 1.4.3 | Incumbent | Mean Delta (95% CI) |
+|---|---:|---:|---:|---:|---:|
+| Eukaryotes (all 14) Exon F1 vs. AUGUSTUS best | 14 | 4/1/9 | 56.35 | 59.22 | −2.87 pp (−8.49 to 3.31) |
+| Eukaryotes (11 same-species) Exon F1 vs. AUGUSTUS | 11 | 2/1/8 | 54.54 | 59.19 | −4.65 pp (−11.28 to 3.24) |
+| Eukaryotes (5 cross-species) Exon F1 vs. AUGUSTUS | 5 | 3/0/2 | 64.05 | 56.00 | +8.05 pp (−8.54 to 30.70) |
+| Eukaryotes (12 native-lineage) Exon F1 vs. Helixer GPU | 12 | 3/0/9 | 54.62 | 67.16 | −12.54 pp (−22.32 to −1.96) |
+| Eukaryotes (9 intact native) Exon F1 vs. Helixer GPU | 9 | 1/0/8 | 59.07 | 75.54 | −16.47 pp (−24.22 to −8.51) |
+| Eukaryotes (9 intact native) Gene F1 vs. Helixer GPU | 9 | 1/0/8 | 28.34 | 49.32 | −20.98 pp (−30.03 to −11.51) |
+| Prokaryotes/Phage/Plasmid (6) Gene F1 vs. Prodigal default | 6 | 1/1/4 | 85.61 | 74.74 | +10.87 pp |
+| Prokaryotes/Phage/Plasmid (6) Gene F1 vs. Prodigal best-code | 6 | 0/2/4 | 85.61 | 88.81 | −3.20 pp (−5.61 to −1.15) |
+
+- **Where SCANSION 1.4.3 loses (eukaryotes):** Across 7 intact vertebrate/invertebrate/land-plant chromosomes, it trails Helixer 0.3.8 by −8.17 to −35.10 pp exon F1 (mean −20.06 pp) and −9.43 to −40.45 pp gene F1 (mean −26.16 pp). Across all 12 native-lineage eukaryotes it is 2W/0T/10L on gene F1 (mean −16.75 pp); on fungi it trails on *U. maydis* (−13.13 pp exon / −11.43 pp gene).
+- **Where SCANSION 1.4.3 loses (prokaryotes/phage/plasmid vs. Prodigal best-code):** Trails on *P. aeruginosa* PAO1 (−4.16 pp, 86.39 vs. 90.55), archaeon *S. acidocaldarius* (−5.21 pp, 80.13 vs. 85.34), phage T4 (−1.62 pp, 87.15 vs. 88.77), and standalone AMR plasmid `p4C141` (−8.01 pp, 74.63 vs. 82.64), while tying *C. jejuni* (+0.06 pp, 89.53 vs. 89.47).
+- **Where SCANSION 1.4.3 wins (eukaryotes & drafts):** Cross-species eukaryotes vs. AUGUSTUS (+8.05 pp exon F1, 3W/0T/2L), fungus *F. graminearum* vs. Helixer (+5.32 pp exon / +5.73 pp gene), and smaller fragmented drafts vs. Helixer (`fgraminearum_n50_10kb` +27.68 pp exon / +19.50 pp gene; `gallus_chr10_n50_50kb` +4.59 pp exon, −11.29 pp gene).
+- **Where SCANSION 1.4.3 wins (protists & genetic codes):** Non-native protists (`lmajor_full` +20.63 pp exon / +13.17 pp gene vs. Helixer; Helixer timed out >1,542 s converting `tgondii_full` on 2,264 contigs) and automatic Code 4 detection on *M. florum* (95.82 vs. Prodigal default 11.65 and explicit `-g 4` 96.07).
+
+---
+
+## Benchmarks — Internal Panel (v1.4.0 vs v1.3.0, Verified Programmatically)
+
+The tables below are the internal development/evaluation panel (not yet re-run for 1.4.3; see the independent 20-genome benchmark above for 1.4.3 vs. Helixer 0.3.8, AUGUSTUS 3.5.0, and Prodigal 2.6.3). Baselines: AUGUSTUS was run in unmasked species-trained mode (`--gff3=off`, 2.5 Mb chunks, no `--softmasking`); Prodigal 2.6.3 reports both default (table 11) and `-g 4` (table 4) on *M. genitalium*. GeneMark-ES is license-gated and was not run in this environment.
 
 ### 1. Public Multi-Kingdom Development Panel (*Ab Initio*, 16t / 32t x86_64 CPU)
 
@@ -183,7 +218,7 @@ The first four genomes were originally held out in v1.0.0; the bottom three were
 2. **Whole-GRCh38 peak memory and gene-count context:** Full 3.1 Gb GRCh38 peak RSS is 14.55 GiB (+0.01 GiB vs 14.54 GiB in v1.3.0), while wall time drops 1.29x (446.2 s to 345.0 s). *Ab initio* whole-GRCh38 calls 14,166 genes and whole *A. thaliana* calls 36,623 (vs ~27.5k annotated) because *ab initio* decoding splits some long loci without RNA or protein guidance.
 3. **Order and strand sensitivity:** Deterministic block sampling and tile-boundary tie-breaking yield 83.9%–99.0% exact-gene Jaccard under contig reordering (*A. fumigatus* dipped from 93.63% to 83.92%) and 81.8%–93.5% under reverse-complementation.
 4. **Isolated plasmids:** Small or mosaic standalone plasmids such as 106 kb `NC_016839.1` can exit cleanly at Stage 0 (`termination_reason: below_stage0_oof_kraft`); annotating plasmids with their host chromosome recovers them.
-5. **Prokaryote specialist gap:** On standard-code bacteria, SCANSION trails Prodigal by 0.2–2.9 gene F1 (on Code-4 *M. genitalium*, SCANSION hits 91.9 vs default Prodigal 17.8 and `-g 4` Prodigal 90.0).
+5. **Prokaryote specialist gap:** On the internal standard-code bacterial panel, SCANSION trails Prodigal by 0.2–2.9 gene F1; on the independent set, it trails by 4.16 pp on *P. aeruginosa* PAO1 (86.39 vs. 90.55), 5.21 pp on archaeon *S. acidocaldarius*, 1.62 pp on phage T4, and 8.01 pp on standalone plasmid `p4C141` (on Code-4 *M. genitalium*, SCANSION hits 91.9 vs default Prodigal 17.8 and `-g 4` Prodigal 90.0).
 6. **Small dips on evidence-guided *S. pombe* and *B. theta*:** Evidence-guided *S. pombe* (+RNA) dipped slightly from 90.2 to 89.6 exon F1, and *B. thetaiotaomicron* moved from 85.2 to 84.6 gene F1. GeneMark-ES was not benchmarked because it is license-gated.
 7. **Zero tuning knobs (not strictly zero constants):** Fixed numerical and regularization constants remain inside the C++ core (listed below). Very short contigs (< 30–100 kb) with fewer than ~20 confident genes return 0 genes; one genetic code and splicing decision is applied per run, emitting one CDS isoform per locus.
 8. **Degraded coding-period repeats:** On 500 kb synthetic arrays, AT 65%, AT 72%, AATG 70%, and CAG 75% call 0 genes in both versions. On five degraded coding-period arrays (v1.4.3 vs v1.4.2): CAG 60% 83 vs 95, CAG 65% 46 vs 50, GAA 70% 173 vs 177, CAG 70% 192 vs 137, and CGGCAG 70% 670 vs 28 (the latter two sit near the 0.6757 KL boundary).
