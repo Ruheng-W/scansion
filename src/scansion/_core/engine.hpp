@@ -964,7 +964,10 @@ inline void fit_boundary_models_from_genes(
 inline std::vector<PredictedGene> resolve_antisense_shadows(std::vector<PredictedGene> genes) {
     if (genes.size() < 2) return genes;
     std::sort(genes.begin(), genes.end(), [](const PredictedGene& a, const PredictedGene& b) {
-        return a.score_nats > b.score_nats;
+        if (a.score_nats != b.score_nats) return a.score_nats > b.score_nats;
+        if (a.chrom != b.chrom) return a.chrom < b.chrom;
+        if (a.exons != b.exons) return a.exons < b.exons;
+        return a.strand < b.strand;
     });
     // Spatial bucket index (4 kb bins per chrom/strand) gives O(1) expected overlap lookup!
     constexpr uint32_t BIN_SHIFT = 12; // 4096 bp
@@ -1020,7 +1023,8 @@ inline std::vector<PredictedGene> deduplicate_seam_overlaps(std::vector<Predicte
     std::sort(genes.begin(), genes.end(), [](const PredictedGene& a, const PredictedGene& b) {
         if (a.chrom != b.chrom) return a.chrom < b.chrom;
         if (a.strand != b.strand) return a.strand < b.strand;
-        return a.score_nats > b.score_nats;
+        if (a.score_nats != b.score_nats) return a.score_nats > b.score_nats;
+        return a.exons < b.exons;
     });
     constexpr uint32_t BIN_SHIFT = 14; // 16 kb
     std::unordered_map<std::string, std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>> idx_p, idx_m;
@@ -1072,6 +1076,95 @@ inline std::vector<PredictedGene> deduplicate_seam_overlaps(std::vector<Predicte
 inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const EngineConfig& cfg) {
     auto t0 = std::chrono::steady_clock::now();
     AnnotateOutput out;
+
+    // Exact Strand-Orientation & Contig-Order Canonicalization (v1.4.5):
+    //   1. Bring each contig to canonical orientation min_lex(seq, revcomp(seq)), swapping ev_plus <-> ev_minus
+    //      (ev_minus is already in reverse-complement strand space, so swap is exact for all evidence tracks).
+    //   2. Sort contigs by strict content-only total order (length DESC, 128-bit FNV-1a ASC, bytes ASC, name ASC)
+    //      so neither contig order nor reverse-complementation can change any internal stage or tie-break.
+    //   3. Restore original contig orientation/order and map predicted genes back to input coordinates on return.
+    struct CanonState {
+        std::vector<ContigInput>& ref;
+        std::vector<size_t> orig_idx;   // canon_pos -> original index
+        std::vector<bool> flipped;      // canon_pos -> whether contig was reverse-complemented
+        std::unordered_map<std::string, std::pair<bool, size_t>> name_flip_len;
+        bool active = false;
+        void restore_contigs() {
+            if (!active) return;
+            const size_t n = ref.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (flipped[i]) {
+                    ref[i].seq = revcomp_seq(ref[i].seq);
+                    std::swap(ref[i].ev_plus, ref[i].ev_minus);
+                }
+            }
+            std::vector<ContigInput> orig(n);
+            for (size_t i = 0; i < n; ++i) orig[orig_idx[i]] = std::move(ref[i]);
+            ref = std::move(orig);
+            active = false;
+        }
+        void unmap_genes(std::vector<PredictedGene>& genes) const {
+            for (auto& g : genes) {
+                auto it = name_flip_len.find(g.chrom);
+                if (it == name_flip_len.end() || !it->second.first) continue;
+                const uint32_t L = uint32_t(it->second.second);
+                g.strand = (g.strand == '+') ? '-' : '+';
+                std::reverse(g.exons.begin(), g.exons.end());
+                for (auto& ex : g.exons) {
+                    uint32_t ns = L - ex.second;
+                    uint32_t ne = L - ex.first;
+                    ex.first = ns;
+                    ex.second = ne;
+                }
+            }
+        }
+        ~CanonState() { restore_contigs(); }
+    } canon{contigs, {}, {}, {}, false};
+
+    if (!contigs.empty()) {
+        const size_t n = contigs.size();
+        struct CKey { size_t idx; size_t len; uint64_t h0; uint64_t h1; bool flip; };
+        std::vector<CKey> keys(n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& s = contigs[i].seq;
+            const size_t L = s.size();
+            bool flip = false;
+            for (size_t p = 0; p < L; ++p) {
+                uint8_t f = s[p];
+                uint8_t r = comp_base(s[L - 1 - p]);
+                if (r != f) { flip = (r < f); break; }
+            }
+            if (flip) {
+                contigs[i].seq = revcomp_seq(contigs[i].seq);
+                std::swap(contigs[i].ev_plus, contigs[i].ev_minus);
+            }
+            // Dual independent 64-bit FNV-1a content hashes for O(1) deterministic ordering
+            uint64_t h0 = 14695981039346656037ULL, h1 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+            for (uint8_t b : contigs[i].seq) {
+                h0 = (h0 ^ uint64_t(b)) * 1099511628211ULL;
+                h1 = (h1 ^ uint64_t(b + 17u)) * 6364136223846793005ULL + 1442695040888963407ULL;
+            }
+            keys[i] = {i, L, h0, h1, flip};
+        }
+        std::sort(keys.begin(), keys.end(), [&](const CKey& a, const CKey& b) {
+            if (a.len != b.len) return a.len > b.len;
+            if (a.h0 != b.h0) return a.h0 < b.h0;
+            if (a.h1 != b.h1) return a.h1 < b.h1;
+            if (contigs[a.idx].seq != contigs[b.idx].seq) return contigs[a.idx].seq < contigs[b.idx].seq;
+            return contigs[a.idx].name < contigs[b.idx].name;
+        });
+        std::vector<ContigInput> sorted_c(n);
+        canon.orig_idx.resize(n);
+        canon.flipped.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            canon.orig_idx[i] = keys[i].idx;
+            canon.flipped[i]  = keys[i].flip;
+            canon.name_flip_len[contigs[keys[i].idx].name] = {keys[i].flip, keys[i].len};
+            sorted_c[i] = std::move(contigs[keys[i].idx]);
+        }
+        contigs = std::move(sorted_c);
+        canon.active = true;
+    }
     auto& diag = out.diag;
 
     if (cfg.threads > 0) {
@@ -1619,8 +1712,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     tasks.push_back({ci, true,  0, L, 0, L});
                 }
             } else {
-                for (size_t core_lo = 0; core_lo < L; core_lo += CHUNK) {
-                    size_t core_hi = std::min(L, core_lo + CHUNK);
+                const size_t n_tiles = (L + CHUNK - 1) / CHUNK;
+                for (size_t ti = 0; ti < n_tiles; ++ti) {
+                    size_t core_lo = (ti * L) / n_tiles;
+                    size_t core_hi = ((ti + 1) * L) / n_tiles;
                     size_t wlo = (core_lo > DATA_OV) ? (core_lo - DATA_OV) : 0;
                     size_t whi = std::min(L, core_hi + DATA_OV);
                     bool has_acgt = false;
@@ -1661,8 +1756,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                         slices.push_back({ci, half, L, a1});
                     }
                 } else {
-                    for (size_t off = 0; off < L; off += SLICE_LEN) {
-                        size_t hi = std::min(L, off + SLICE_LEN);
+                    const size_t ns = (L + SLICE_LEN - 1) / SLICE_LEN;
+                    for (size_t si = 0; si < ns; ++si) {
+                        size_t off = (si * L) / ns;
+                        size_t hi  = ((si + 1) * L) / ns;
                         if (hi - off < 500) continue;
                         size_t a = count_acgt_span(ci, off, hi);
                         if (a >= 500) slices.push_back({ci, off, hi, a});
@@ -1673,8 +1770,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             std::vector<SliceInfo> avail;
             for (size_t ci = 0; ci < NC; ++ci) {
                 size_t L = contigs[ci].seq.size();
-                for (size_t off = 0; off < L; off += SLICE_LEN) {
-                    size_t hi = std::min(L, off + SLICE_LEN);
+                const size_t ns = std::max<size_t>(1, (L + SLICE_LEN - 1) / SLICE_LEN);
+                for (size_t si = 0; si < ns; ++si) {
+                    size_t off = (si * L) / ns;
+                    size_t hi  = ((si + 1) * L) / ns;
                     if (hi - off < 2000) continue;
                     size_t a = count_acgt_span(ci, off, hi);
                     if (a >= 2000) avail.push_back({ci, off, hi, a});
@@ -1833,7 +1932,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         size_t keep_pairs = std::max<size_t>(1, EM_TARGET_TILES / 2);
         em_bp_tot = 0;
         for (size_t k = 0; k < keep_pairs; ++k) {
-            size_t pi = (k * n_pairs) / keep_pairs;
+            size_t pi = ((2 * k + 1) * n_pairs) / (2 * keep_pairs);
             size_t ti0 = pi * 2;
             em_tasks.push_back(all_tasks[ti0]);
             { const auto& sq = contigs[all_tasks[ti0].ci].seq; for (size_t q = all_tasks[ti0].keep_lo; q < all_tasks[ti0].keep_hi; ++q) if (sq[q] < 4) ++em_bp_tot; }
@@ -2287,9 +2386,12 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         }
     }
 
+    canon.unmap_genes(out.genes);
+    canon.restore_contigs();
     std::sort(out.genes.begin(), out.genes.end(), [](const PredictedGene& a, const PredictedGene& b) {
         if (a.chrom != b.chrom) return a.chrom < b.chrom;
         if (a.exons.front().first != b.exons.front().first) return a.exons.front().first < b.exons.front().first;
+        if (a.exons.back().second != b.exons.back().second) return a.exons.back().second < b.exons.back().second;
         return a.strand < b.strand;
     });
 

@@ -2,6 +2,17 @@
 
 All notable changes to SCANSION are documented in this file. See `README.md` for full benchmark tables.
 
+## v1.4.5 (2026-12-20)
+
+### Fixed
+- **Exact whole-assembly reverse-complement and contig-order invariance (1.0000 Jaccard, 0 differing genes):**
+  - *Layer 1 (algorithmic symmetry refinements):* `physics.hpp::assign_global_gc_bins()` samples GC windows on a centered stride (symmetric to within 1 bp under floor division); `engine.hpp::build_all_tasks()` and `build_probe_folds()` partition contigs into equal-width tiles/slices (within 1 bp); stratified EM uses exact mirror-midpoint tile indexing `((2 * k + 1) * n_pairs) / (2 * keep_pairs)`; and `resolve_antisense_shadows()` / `deduplicate_seam_overlaps()` use strict zero-tolerance total-order tie-breakers. Without canonicalization (Layer 1 alone), reverse-complement Jaccard moves from 0.2903 to 0.7504 on *Z. mays* chr10 (exon F1 38.99 vs 38.50) and 0.9210 to 0.9422 on *F. graminearum* (exon F1 64.67 vs 64.38), stays 0.9973 on *E. coli*, and decreases from 0.9935 to 0.9762 on *S. cerevisiae*.
+  - *Layer 2 (exact input canonicalization):* `engine.hpp::run_scansion()` canonicalizes each contig to `min_lex(seq, revcomp(seq))` (swapping `ev_plus <-> ev_minus` in strand space for `--rna` 5-column 1-based junction TSV / STAR / GTF and `--proteins` BLAST6 / GFF3 tracks) and orders contigs by content (`length DESC, dual FNV-1a hash ASC, bytes ASC, name ASC`), restoring original coordinates and contig order before returning.
+  - Across six whole genomes (*E. coli* K-12, *S. cerevisiae*, *F. graminearum*, *Z. mays* chr10, *U. maydis*, and *L. major*), both reverse-complement and contig-order exact-gene Jaccard reach 1.0000 (0 differing genes). Residual inner-step orientation sensitivity remains if a single terminal base edit flips a contig's canonical orientation (11 genes on *E. coli*, 94 on *S. cerevisiae*; ~5%–6% borderline calls on *F. graminearum* even without flipping); removing that inner-step residual is targeted for `v1.5.0`.
+- **Memory & timing notes:** 5-run interleaved wall times improve on *E. coli* (4.83 to 4.13 s), *F. graminearum* (37.90 to 36.96 s, −505 MB peak RSS), and *Z. mays* chr10 (77.81 to 76.73 s); content-ordered decoding increases peak RSS on *S. cerevisiae* (1282.2 to 1595.1 MB, +24%) and single-run *L. major* (1512 to 1994 MB, +32%).
+- **Permanent symmetry regression suite:** Added `tests/test_v145_symmetry.py` testing exact gene-set equality (zero tolerance) under reverse-complementation, contig reversal, mixed selective-RC plus permutation, a multi-slice heterogeneous-GC assembly that fails on v1.4.4 (43 differing genes, RC Jaccard 0.8562), active `--rna` 5-column 1-based junction TSV reverse-complementation, and active `--proteins` BLAST6 reverse-complementation (`93 passed, 1 skipped`).
+- **Open constant-cliff count (`1.4.x` line):** 5 open constant-cliff rows remain (Stage-1 OOF splicing gate in `engine.hpp`, 3-state CGI/HGC HMM KL gate in `coding.hpp`, GC isochore bin step in `physics.hpp`, plus `SITE_BND_FLOOR = -3.0` and `POST_KEEP = 0.015` in `fb_mea.hpp`).
+
 ## v1.4.4 (2026-12-20)
 
 ### Bug Fix — Unread `N` Runs and Hard-Masked Assemblies

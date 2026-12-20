@@ -6,16 +6,16 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.4.4) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
+SCANSION (v1.4.5) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
 
-## Known issues (1.4.4)
+## Known issues (1.4.5)
 
 *(Items 3–5 below carry forward audited 1.4.3 open-benchmark measurements not targeted by v1.4.4.)*
 
-- **Hard-masked genomes are fixed for long masked blocks (maize, human) and not for dense short ones:** On WindowMasker-masked *F. graminearum* (7.02% `N`, 108,185 ~19-bp runs hitting 92% of genes), v1.4.4 reaches 12.78 exon F1 vs 64.38 unmasked (reverse-complement agreement 0.62, near the 1.2-nat splice gate). Prefer unmasked or soft-masked FASTAs for dense short masks.
+- **Hard-masked genomes are fixed for long masked blocks (maize, human) and not for dense short ones:** On WindowMasker-masked *F. graminearum* (7.02% `N`, 108,185 ~19-bp runs hitting 92% of genes), v1.4.4 reaches 12.78 exon F1 vs 64.38 unmasked (reverse-complement agreement 0.62 in 1.4.4, now 1.0000 in 1.4.5 via input canonicalization; still near the 1.2-nat splice gate). Prefer unmasked or soft-masked FASTAs for dense short masks.
 - **Sites with `N` inside splice WAM windows:** Placing `N` in the splice windows of 50%–90% of reference introns keeps splicing ON (66.32 to 63.25 exon F1), whereas at 100% the Stage-1 gate sits at 1.195 vs 1.2 and flips OFF (7.70 vs 70.06 in 1.4.3, where `N` acted as an intron marker; real masks hit 1%–11% of introns).
 - **False genes on non-coding sequence once the Stage-0 gate is bypassed:** Standalone 0-gene results (26 of 35 null files, plus 160 Mb dinucleotide-shuffled DNA) reflect early whole-file exit via the Stage-0 gate (`below_stage0_oof_kraft`), not decoded filtering. Once Stage 0 does not stop the run:
   - Inside intact human `hsapiens_chr19` 0-CDS RepeatMasker LTR blocks (3.50 Mb), SCANSION 1.4.3 calls 41 false genes (11.7/Mb, 1.74% bp) vs. Helixer 0.3.8 at 1 (0.3/Mb) and AUGUSTUS 3.5.0 at 11 (3.1/Mb) (while calling fewer than AUGUSTUS on LINE 2 vs. 13, Satellite 0 vs. 24, and pseudogenes 61 vs. 78; Helixer 1, 1, 57).
@@ -25,7 +25,22 @@ SCANSION (v1.4.4) annotates protein-coding genes directly from raw genomic FASTA
   - Reversed (non-complemented) 5 Mb *F. graminearum* DNA yields 3,045 single-exon calls vs. AUGUSTUS 400 and Helixer 1. Standalone `degraded_real_L1_div15` sits on a Stage-0 knife-edge (original seed 91; 3 fresh seeds 0/0/0; spiked into *F. graminearum* 1).
 - **Collapse on a large fragmented high-TE plant assembly:** On fragmented maize `zmays_chr10_152mb_n50_50kb` (152.4 Mb, 3,071 contigs, N50 52.3 kb), exon F1 drops from 38.40% (intact chr10) to 4.82% (1.95% gene F1; 867 predicted genes vs. 5,598 intact), trailing Helixer 0.3.8 (39.31% exon, 22.30% gene in 407.5 s) by −34.49 pp and unmasked AUGUSTUS 3.5.0 (15.07% exon) by −10.25 pp.
 - **Splicing enabled on an intronless genome:** On intronless kinetoplastid *Leishmania major* Friedlin (`lmajor_full`, 32.9 Mb, 0 reference introns), 1.4.3 erroneously enables splicing (`splicing_enabled=True`), scoring 67.75% exon F1 / 70.06% gene F1.
-- **Reverse-complement and contig-order sensitivity:** Reverse-complementing an unmasked genome changes the calls: exact-gene agreement is 0.29 on *Z. mays* chr10 and 0.92 on *F. graminearum* in both 1.4.3 and 1.4.4 (0.98 on *U. maydis*, 0.95 on *L. major*; contig-order agreement 0.93–0.98). 3-run repeat determinism is exact (0.0 pp, bit-identical GFF3).
+- **Reverse-complement and contig-order invariance (whole-assembly exact in 1.4.5; residual edit sensitivity):** Whole-assembly reverse-complementation and contig reordering now yield 1.0000 exact-gene agreement (0 differing genes) across all six tested whole genomes (*E. coli*, *S. cerevisiae*, *F. graminearum*, *Z. mays* chr10, *U. maydis*, and *L. major*) as well as active `--rna` and `--proteins` runs via fixed internal contig canonicalization. Because residual inner-step asymmetry remains (uncanonicalized Layer-1 RC agreement: 0.9973 *E. coli*, 0.9762 *S. cerevisiae* vs 0.9935 in 1.4.4, 0.9422 *F. graminearum*, 0.7504 *Z. mays* chr10 vs 0.2903), a single terminal base edit that flips a contig's chosen orientation can still move calls (11 genes on *E. coli*, 94 on *S. cerevisiae*; ~5%–6% borderline calls on *F. graminearum* even without flipping). 3-run repeat determinism remains exact (0.0 pp, bit-identical GFF3).
+
+### What's New in v1.4.5
+
+- **Exact whole-assembly reverse-complement and contig-order invariance (1.0000 Jaccard, 0 differing genes):** Centered GC window sampling, equal-width tiling, mirror-midpoint stratified-EM selection, strict zero-tolerance tie-breakers, and deterministic input canonicalization (`min_lex(seq, revcomp(seq))` with `ev_plus <-> ev_minus` swap and content-based contig ordering) guarantee identical gene sets under whole-assembly reverse-complementation and contig reordering across *ab initio*, `--rna`, and `--proteins` runs (see Known issues for residual single-base edit sensitivity when an edit flips a contig's internal orientation).
+- **5-seed stability, timing, and memory trade-offs:** 5-seed call-flip share drops 36% on *F. graminearum* (0.00391 to 0.00249; *E. coli* unchanged at 0.00121). 5-run interleaved wall times improve on *E. coli* (4.83 to 4.13 s), *F. graminearum* (37.90 to 36.96 s, −505 MB peak RSS), and *Z. mays* chr10 (77.81 to 76.73 s), whereas content-ordered decoding increases peak RSS on *S. cerevisiae* (1282.2 to 1595.1 MB, +24%) and single-run *L. major* (1512 to 1994 MB, +32%).
+- **Open constant cliffs remaining (1.4.x):** 5 open rows (`engine.hpp` Stage-1 OOF splicing gate, `coding.hpp` 3-state CGI HMM KL gate, `physics.hpp` GC isochore bin step, and `fb_mea.hpp` `SITE_BND_FLOOR` / `POST_KEEP`).
+
+| Assembly (v1.4.5 vs v1.4.4, 16t) | v1.4.4 Ex/Gn | v1.4.5 Ex/Gn | RC Jaccard (v1.4.4 → v1.4.5) | Order Jaccard (v1.4.4 → v1.4.5) | Wall / Peak RSS (v1.4.5) |
+|---|---:|---:|---:|---:|---:|
+| *E. coli* K-12 | 87.71 / 87.66 | 87.71 / 87.66 | 0.9973 → 1.0000 | — | 4.13 s / 811.9 MB |
+| *S. cerevisiae* | 80.94 / 83.69 | 81.06 / 83.75 | 0.9935 → 1.0000 | 0.9772 → 1.0000 | 17.89 s / 1595.1 MB |
+| *F. graminearum* PH-1 | 64.38 / 48.95 | 64.61 / 49.09 | 0.9210 → 1.0000 | 0.9389 → 1.0000 | 36.96 s / 4339.2 MB |
+| *Z. mays* chr10 | 38.50 / 13.74 | 38.65 / 13.34 | 0.2903 → 1.0000 | — | 76.73 s / 6131.6 MB |
+| *U. maydis* | 58.63 / 61.05 | 58.67 / 61.11 | 0.9777 → 1.0000 | 0.9825 → 1.0000 | — |
+| *L. major* | 67.75 / 70.06 | 67.56 / 69.89 | 0.9494 → 1.0000 | 0.9985 → 1.0000 | — |
 
 ### What's New in v1.4.4
 
@@ -229,7 +244,7 @@ The first four genomes were originally held out in v1.0.0; the bottom three were
 - **Extended giant random-DNA stress sweep (129 files, 2–48 Mb, GC 0.35–0.68):** 0/43 below 24 Mb and 0/86 at 24–48 Mb (0/129 total, down from 3/86 in v1.3.0).
 - **Structural integrity:** 0 internal stop codons and 0 hybrid U2/U12 (GT-AC or AT-AG) introns across all 26 genome assemblies and 4 evidence-guided runs.
 - **Thread determinism:** Byte-identical GFF3 output across 1, 16, and 32 threads on *S. pombe* chr III.
-- **Contig-order exact-gene Jaccard (vs v1.3.0):** *S. pombe* 98.97% (was 98.84%), *S. cerevisiae* 97.55% (was 96.72%), *C. elegans* 92.28% (was 92.29%), *A. fumigatus* 83.92% (was 93.63%).
+- **Contig-order exact-gene Jaccard (v1.4.0 vs v1.3.0; now 100.00% in v1.4.5):** *S. pombe* 98.97% (was 98.84%), *S. cerevisiae* 97.55% (was 96.72%), *C. elegans* 92.28% (was 92.29%), *A. fumigatus* 83.92% (was 93.63%).
 - **Reverse-complement exact-gene Jaccard (vs v1.3.0):** *S. pombe* chr III 93.45% (was 94.03%), *A. fumigatus* 81.83% (was 83.06%).
 
 ---

@@ -223,7 +223,10 @@ inline void assign_global_gc_bins(
         if (L == 0) continue;
         int cur_gc = 0, cur_acgt = 0;
         size_t wlo = 0, whi = 0;
-        for (size_t p = 0; p < L; p += stride) {
+        const size_t n_steps = (L + stride - 1) / stride;
+        const size_t p_start = (L > (n_steps - 1) * stride) ? (L - 1 - (n_steps - 1) * stride) / 2 : 0;
+        for (size_t stp = 0; stp < n_steps; ++stp) {
+            const size_t p = p_start + stp * stride;
             size_t tlo = (p > size_t(half)) ? (p - size_t(half)) : 0;
             size_t thi = std::min(L, p + size_t(half));
             if (tlo >= whi) {
