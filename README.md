@@ -13,6 +13,7 @@ SCANSION (v1.4.3) annotates protein-coding genes directly from raw genomic FASTA
 
 ## Known issues (1.4.3)
 
+- **Do not pass hard-masked (`N`-masked) FASTAs:** In 1.4.3, hard-masked inputs disable splicing and drop more than 95% of gene calls outside masked regions (*F. graminearum* with 6.38% `N`-masking falls from 64.28 exon / 48.76 gene F1 to 0.61 / 1.16, outside-mask Jaccard 0.0213; *Z. mays* chr10 with 78.24% `N`-masking falls from 38.40 / 13.75 to 2.75 / 6.25, outside-mask Jaccard 0.0442). Pass **unmasked or soft-masked** (lowercase) FASTAs instead — both give identical output (Jaccard 1.0000).
 - **False genes on non-coding sequence once the Stage-0 gate is bypassed:** Standalone 0-gene results (26 of 35 null files, plus 160 Mb dinucleotide-shuffled DNA) reflect early whole-file exit via the Stage-0 gate (`below_stage0_oof_kraft`), not decoded filtering. Once Stage 0 does not stop the run:
   - Inside intact human `hsapiens_chr19` 0-CDS RepeatMasker LTR blocks (3.50 Mb), SCANSION 1.4.3 calls 41 false genes (11.7/Mb, 1.74% bp) vs. Helixer 0.3.8 at 1 (0.3/Mb) and AUGUSTUS 3.5.0 at 11 (3.1/Mb) (while calling fewer than AUGUSTUS on LINE 2 vs. 13, Satellite 0 vs. 24, and pseudogenes 61 vs. 78; Helixer 1, 1, 57).
   - Spiking 500 kb dinucleotide-shuffled (`gc48`), `rmsk_line`, and `rmsk_ltr` contigs into real *F. graminearum* (`fgraminearum_full`) yields 8 (16.0/Mb), 15 (30.0/Mb), and 7 (14.0/Mb) false genes.
