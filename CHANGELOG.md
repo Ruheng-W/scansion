@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to SCANSION. Benchmarks for the current release are in the [README](README.md).
+All notable changes to SCANSION are documented in this file. See `README.md` for full benchmark tables.
+
+## v1.4.4 (2026-12-20)
+
+### Bug Fix — Unread `N` Runs and Hard-Masked Assemblies
+- **Exclude unread `N` runs from GC variance, probe/decoy slicing, and splice WAM training:** `assign_global_gc_bins()` weights GC windows by ACGT fraction (`n / w`, identically `1.0` on all `N`-free windows) and subtracts exact excess binomial sampling variance `g(1-g)*(1/n - 1/w)` on partially-`N` windows (zero on `N`-free windows, smooth and monotone with no two-tier cliff). Stage-1 `build_probe_folds()`, Stage-2 M-step decoy slicing, and stratified `em_bp_tot` budget strictly by ACGT base count instead of dropping slices above 50% `N`.
+- **WAM-window `N`-free splice training (`splice_wams_clean` / `gene_intron_wams_clean`):** `fit_boundary_models_from_genes()`, Stage-1 `fit_fold_splice()`, and Stage-2 M-step intron-length fitting exclude candidate introns whose donor (`[-3..+6)`) or acceptor (`[-20..+3)`) WAM windows contain `N`, blocking exonic `N`-bridging pseudo-introns while preserving real introns that carry mid-intron masked repeats (hard-masked *H. sapiens* chr22 49.45/8.85 to 49.52/8.62; mid-intron 8-`N` *F. graminearum* 67.16/51.41 to 67.48/51.89).
+- **Restores splicing on long-block hard-masked assemblies (caveat for dense short masks):** On hard-masked *Z. mays* chr10 (78.24% RepeatMasker `N`), splicing stays ON in both orientations and exon / gene F1 rises from 2.75 / 6.25 in v1.4.3 to **47.23 / 15.37** in v1.4.4 (+8.83 exon / +1.62 gene over unmasked 38.40 / 13.75). On densely WindowMasker hard-masked *F. graminearum* (7.02% total `N`, 108,185 short ~19 bp runs hitting 92% of genes), splicing stays ON (12.78 / 2.11 vs 0.61 / 1.16 in v1.4.3), but unmasked or soft-masked input remains strongly recommended because dense short `N` runs still split coding ORFs.
+- **Measured v1.4.3 `N`-gap breakpoint:** On *F. graminearum* titrated with random `N` gaps, v1.4.3 flipped `splicing_enabled` OFF between 2% and 5% for short 25-bp `N` runs and whenever all 500-kb probe slices exceeded 50% `N`. v1.4.4 keeps splicing ON across 0.5%–5% 25-bp `N` gaps (OFF at 7.5%–10%) and 0.5%–55% 500-bp scaffold `N` gaps.
+- **Exact `N`-free parity, optional `--seed`, and tests (`tests/test_v144_n_masking.py`):** SHA-256 bit-identical to v1.4.3 on `N`-free genomes (including fragmented 200-bp-contig assemblies), exact uppercase/lowercase/soft-masked invariance (Jaccard 1.0000), clean `short_input` (0 genes) on standalone all-`N` contigs, optional `--seed` flag on `scansion-core` (default 0 reproduces exact v1.4.3 decoy shuffle seeds; 5-seed call-flip share 0.12% on *E. coli* and 0.39% on *F. graminearum*), and 6 permanent regression tests (89 passed, 1 skipped).
+- **Open constant cliffs remaining on the 1.4.x line:** 3 (`engine.hpp` Stage-1 OOF splicing gate, `coding.hpp` 3-state CGI/HGC HMM KL gate, and `physics.hpp` GC isochore bin step).
 
 ## v1.4.3 (2026-12-19)
 

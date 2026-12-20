@@ -207,12 +207,15 @@ inline void assign_global_gc_bins(
     const int half = win / 2;
     gc_plus.resize(nc);
 
-    // Pass 1: Sample smoothed local GC every 64 bp using O(1)-RAM sliding window (0 B/bp extra!)
-    std::vector<float> samples;
-    samples.reserve(250000);
-    size_t total_bp = 0;
-    for (size_t i = 0; i < nc; ++i) total_bp += seqs[i]->size();
-    const size_t stride = std::max<size_t>(64, total_bp / 200000);
+    // Pass 1: Sample smoothed local GC using O(1)-RAM sliding window (0 B/bp extra!)
+    // Subtract exact excess binomial sampling variance g(1-g)*(1/n - 1/W) for partially-N windows
+    // (identically 0 on N-free windows -> exact parity on 0-N genomes, zero two-tier cliff).
+    struct GCSample { float g; uint16_t n; uint16_t w; };
+    std::vector<GCSample> gsamples;
+    gsamples.reserve(250000);
+    size_t total_acgt = 0;
+    for (size_t i = 0; i < nc; ++i) for (uint8_t b : *seqs[i]) if (b < 4) ++total_acgt;
+    const size_t stride = std::max<size_t>(64, total_acgt / 200000);
 
     for (size_t i = 0; i < nc; ++i) {
         const auto& seq = *seqs[i];
@@ -239,20 +242,37 @@ inline void assign_global_gc_bins(
                 }
             }
             wlo = tlo; whi = thi;
-            if (cur_acgt >= 32) samples.push_back(float(cur_gc) / float(cur_acgt));
+            if (cur_acgt >= 32) {
+                gsamples.push_back({float(cur_gc) / float(cur_acgt), uint16_t(cur_acgt), uint16_t(thi - tlo)});
+            }
         }
     }
 
     int k = 1;
     std::vector<float> edges = {0.0f, 1.01f};
-    if (samples.size() >= 200) {
+    if (gsamples.size() >= 200) {
+        std::vector<float> samples;
+        samples.reserve(gsamples.size());
+        double wsum = 0.0, gsum = 0.0;
+        for (const auto& s : gsamples) {
+            samples.push_back(s.g);
+            double wf = double(s.n) / double(std::max<uint16_t>(1, s.w));
+            wsum += wf;
+            gsum += wf * double(s.g);
+        }
         std::sort(samples.begin(), samples.end());
-        double mean = 0.0;
-        for (float v : samples) mean += v;
-        mean /= double(samples.size());
-        double var = 0.0;
-        for (float v : samples) { double d = v - mean; var += d * d; }
-        double sd = std::sqrt(var / double(samples.size()));
+        double mean = gsum / std::max(1.0, wsum);
+        double var_obs = 0.0, var_exc = 0.0;
+        for (const auto& s : gsamples) {
+            double d = double(s.g) - mean;
+            double wf = double(s.n) / double(std::max<uint16_t>(1, s.w));
+            var_obs += wf * d * d;
+            if (s.n < s.w) {
+                double ex = double(s.g) * (1.0 - double(s.g)) * (1.0 / double(s.n) - 1.0 / double(s.w));
+                var_exc += wf * ex;
+            }
+        }
+        double sd = std::sqrt(std::max(0.0, (var_obs - var_exc) / std::max(1.0, wsum)));
         k = std::clamp(int(std::floor(sd / 0.035)) + 1, 1, 5);
         edges.assign(k + 1, 0.0f);
         edges[0] = 0.0f; edges[k] = 1.01f;

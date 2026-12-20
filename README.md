@@ -6,22 +6,43 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.4.3) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
+SCANSION (v1.4.4) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
 
-## Known issues (1.4.3)
+## Known issues (1.4.4)
 
-- **Do not pass hard-masked (`N`-masked) FASTAs:** In 1.4.3, hard-masked inputs disable splicing and drop more than 95% of gene calls outside masked regions (*F. graminearum* with 6.38% `N`-masking falls from 64.28 exon / 48.76 gene F1 to 0.61 / 1.16, outside-mask Jaccard 0.0213; *Z. mays* chr10 with 78.24% `N`-masking falls from 38.40 / 13.75 to 2.75 / 6.25, outside-mask Jaccard 0.0442). Pass **unmasked or soft-masked** (lowercase) FASTAs instead — both give identical output (Jaccard 1.0000).
+*(Items 3–5 below carry forward audited 1.4.3 open-benchmark measurements not targeted by v1.4.4.)*
+
+- **Hard-masked genomes are fixed for long masked blocks (maize, human) and not for dense short ones:** On WindowMasker-masked *F. graminearum* (7.02% `N`, 108,185 ~19-bp runs hitting 92% of genes), v1.4.4 reaches 12.78 exon F1 vs 64.38 unmasked (reverse-complement agreement 0.62, near the 1.2-nat splice gate). Prefer unmasked or soft-masked FASTAs for dense short masks.
+- **Sites with `N` inside splice WAM windows:** Placing `N` in the splice windows of 50%–90% of reference introns keeps splicing ON (66.32 to 63.25 exon F1), whereas at 100% the Stage-1 gate sits at 1.195 vs 1.2 and flips OFF (7.70 vs 70.06 in 1.4.3, where `N` acted as an intron marker; real masks hit 1%–11% of introns).
 - **False genes on non-coding sequence once the Stage-0 gate is bypassed:** Standalone 0-gene results (26 of 35 null files, plus 160 Mb dinucleotide-shuffled DNA) reflect early whole-file exit via the Stage-0 gate (`below_stage0_oof_kraft`), not decoded filtering. Once Stage 0 does not stop the run:
   - Inside intact human `hsapiens_chr19` 0-CDS RepeatMasker LTR blocks (3.50 Mb), SCANSION 1.4.3 calls 41 false genes (11.7/Mb, 1.74% bp) vs. Helixer 0.3.8 at 1 (0.3/Mb) and AUGUSTUS 3.5.0 at 11 (3.1/Mb) (while calling fewer than AUGUSTUS on LINE 2 vs. 13, Satellite 0 vs. 24, and pseudogenes 61 vs. 78; Helixer 1, 1, 57).
   - Spiking 500 kb dinucleotide-shuffled (`gc48`), `rmsk_line`, and `rmsk_ltr` contigs into real *F. graminearum* (`fgraminearum_full`) yields 8 (16.0/Mb), 15 (30.0/Mb), and 7 (14.0/Mb) false genes.
+  - Appending 5, 50, or 160 Mb Markov-1 dinucleotide-matched random contigs to *F. graminearum* yields 57, 329, and 428 false genes on the random contigs (and a 7.3% drop in real-contig calls at 160 Mb in 1.4.3; not targeted by 1.4.4).
   - Standalone degraded coding-period arrays trigger EM self-training false positives: `CGGCAG_div30` = 709 (85.9% bp) and `CGGCAG_div50` = 1,284 (83.6% bp) vs. Helixer 0–3 and AUGUSTUS 232–528; `CAG_div50` = 1,228 (80.9% bp) and `GAA_div50` = 601 (79.5% bp) (no incumbent run; on `CAG_div30`/`GAA_div30`, AUGUSTUS calls 496/158 and Helixer 0/0). All four drop to 0 when spiked into *F. graminearum*.
   - Reversed (non-complemented) 5 Mb *F. graminearum* DNA yields 3,045 single-exon calls vs. AUGUSTUS 400 and Helixer 1. Standalone `degraded_real_L1_div15` sits on a Stage-0 knife-edge (original seed 91; 3 fresh seeds 0/0/0; spiked into *F. graminearum* 1).
 - **Collapse on a large fragmented high-TE plant assembly:** On fragmented maize `zmays_chr10_152mb_n50_50kb` (152.4 Mb, 3,071 contigs, N50 52.3 kb), exon F1 drops from 38.40% (intact chr10) to 4.82% (1.95% gene F1; 867 predicted genes vs. 5,598 intact), trailing Helixer 0.3.8 (39.31% exon, 22.30% gene in 407.5 s) by −34.49 pp and unmasked AUGUSTUS 3.5.0 (15.07% exon) by −10.25 pp.
 - **Splicing enabled on an intronless genome:** On intronless kinetoplastid *Leishmania major* Friedlin (`lmajor_full`, 32.9 Mb, 0 reference introns), 1.4.3 erroneously enables splicing (`splicing_enabled=True`), scoring 67.75% exon F1 / 70.06% gene F1.
-- **Contig-order and reverse-complement invariance:** Exact-gene Jaccard on the independent set is 0.9325 / 0.9240 (*F. graminearum*), 0.9806 / 0.9769 (*U. maydis*), and 0.9518 / 0.9494 (*L. major*); 3-run repeat determinism is exact (range 0.0 pp, bit-identical GFF3).
+- **Reverse-complement and contig-order sensitivity:** Reverse-complementing an unmasked genome changes the calls: exact-gene agreement is 0.29 on *Z. mays* chr10 and 0.92 on *F. graminearum* in both 1.4.3 and 1.4.4 (0.98 on *U. maydis*, 0.95 on *L. major*; contig-order agreement 0.93–0.98). 3-run repeat determinism is exact (0.0 pp, bit-identical GFF3).
+
+### What's New in v1.4.4
+
+- **Hard-masked and `N`-gappy assembly fix:** `assign_global_gc_bins()` weights windows by ACGT fraction (`n / w`) and subtracts exact excess binomial GC variance on partially-`N` windows, Stage-1/Stage-2 slices budget by ACGT count, and splice training requires `N`-free donor (`[-3..+6)`) and acceptor (`[-20..+3)`) WAM windows (preserving real introns with mid-intron repeats).
+- **Exact `N`-gap resilience and `N`-free parity:** In v1.4.3, splicing flipped OFF at 2%–5% 25-bp `N` runs or >50% per-slice `N`; v1.4.4 keeps splicing ON across 0.5%–5% 25-bp gaps (OFF at 7.5%–10%) and 0.5%–55% 500-bp gaps, stays SHA-256 identical on `N`-free genomes (fragmented contigs included), adds `--seed`, and keeps standalone nulls at 0 (3 open cliffs remain on 1.4.x).
+
+| v1.4.4 Verification Case | v1.4.3 Exon / Gene F1 | v1.4.4 Exon / Gene F1 | v1.4.4 Wall (16t) | v1.4.4 Peak RSS |
+|---|---:|---:|---:|---:|
+| *E. coli* K-12 unmasked (0% `N`) | 87.71 / 87.66 | 87.71 / 87.66 | 4.51 s | 832.6 MB |
+| *F. graminearum* unmasked | 64.28 / 48.76 | 64.38 / 48.95 | 26.70 s | 4901.9 MB |
+| *F. graminearum* soft-masked | 64.28 / 48.76 | 64.38 / 48.95 | 27.61 s | 4923.4 MB |
+| *F. graminearum* hard-masked (7.02% `N`) | 0.61 / 1.16 | **12.78 / 2.11** | — | — |
+| *F. graminearum* mid-intron 8-`N` | 67.16 / 51.41 | **67.48 / 51.89** | — | — |
+| *Z. mays* chr10 unmasked | 38.40 / 13.75 | 38.50 / 13.74 | 74.36 s | 6189.7 MB |
+| *Z. mays* chr10 soft-masked | 38.40 / 13.75 | 38.50 / 13.74 | 77.02 s | 6034.8 MB |
+| *Z. mays* chr10 hard-masked (78.24% `N`) | 2.75 / 6.25 | **47.23 / 15.37** | — | — |
+| *H. sapiens* chr22 hard-masked (64.2% `N`) | 49.45 / 8.85 | 49.52 / 8.62 | — | — |
 
 ### What's New in v1.4.3
 

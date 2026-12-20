@@ -472,6 +472,7 @@ int main(int argc, char** argv) {
             else if (a == "--diag" && i + 1 < argc) diag_path = argv[++i];
             else if (a == "--fdr" && i + 1 < argc) cfg.fdr_q = std::stod(argv[++i]);
             else if (a == "-t" && i + 1 < argc) cfg.threads = std::stoi(argv[++i]);
+            else if (a == "--seed" && i + 1 < argc) cfg.seed = std::stoull(argv[++i]);
             else if (a == "--no-partial") cfg.allow_partial = false;
             else if (a == "--gcode" && i + 1 < argc) {
                 std::string gv = argv[++i];
@@ -488,7 +489,7 @@ int main(int argc, char** argv) {
             }
         }
         if (fa_path.empty() || out_path.empty()) {
-            std::cerr << "Usage: scansion-core -i <genome.fa> -o <out.gff3> [--rna <gtf|junc.tsv>] [--proteins <blast6.tsv|spliced.gff3>] [--fdr 0.05] [-t threads] [--diag diag.json]\n";
+            std::cerr << "Usage: scansion-core -i <genome.fa> -o <out.gff3> [--rna <gtf|junc.tsv>] [--proteins <blast6.tsv|spliced.gff3>] [--fdr 0.05] [-t threads] [--seed u64] [--diag diag.json]\n";
             return 2;
         }
         if (!(cfg.fdr_q > 0.0 && cfg.fdr_q <= 1.0)) {

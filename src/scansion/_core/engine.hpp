@@ -34,7 +34,8 @@ struct EngineConfig {
     double fdr_q = 0.05;         // Shuffled-decoy target-decoy score cutoff level
     double fwer_alpha = 0.001;   // Global out-of-fold coding compression bound
     int max_em_iters = 5;        // Self-stopping EM upper cap
-    int threads = 0;             // 0 = OpenMP default
+    int threads = 0;
+    uint64_t seed = 0; // 0 = default deterministic internal decoy shuffle seeds
     bool allow_partial = true;
     int gcode_table = 0;         // 0 = auto-detect (1/4/6), else explicit table (1, 4, 6, 11)
 };
@@ -362,6 +363,29 @@ inline std::pair<std::vector<SeedSegment>, size_t> extract_stage0_seeds(
     return {std::move(seeds), n_exon_seeds};
 }
 
+inline bool splice_wams_clean(const uint8_t* seq, size_t L, size_t dp, size_t ap) noexcept {
+    if (dp < 3 || dp + 6 > L || ap < 20 || ap + 3 > L) return false;
+    for (size_t p = dp - 3; p < dp + 6; ++p) if (seq[p] >= 4) return false;
+    for (size_t p = ap - 20; p < ap + 3; ++p) if (seq[p] >= 4) return false;
+    return true;
+}
+
+inline bool gene_intron_wams_clean(const std::vector<uint8_t>& fwd, bool is_minus, uint32_t e_end, uint32_t next_start) noexcept {
+    const size_t L = fwd.size();
+    if (e_end + 10 >= next_start || next_start > L) return false;
+    if (!is_minus) {
+        return splice_wams_clean(fwd.data(), L, e_end, next_start - 2);
+    } else {
+        // Minus strand: forward [e_end, next_start) maps to strand dp = L - next_start, ap = L - e_end - 2
+        // Donor WAM [dp-3, dp+6) in minus coords = forward [next_start - 6, next_start + 3)
+        // Acceptor WAM [ap-20, ap+3) in minus coords = forward [e_end - 1, e_end + 22)
+        if (next_start < 6 || next_start + 3 > L || e_end < 1 || e_end + 22 > L) return false;
+        for (size_t p = next_start - 6; p < next_start + 3; ++p) if (fwd[p] >= 4) return false;
+        for (size_t p = e_end - 1; p < e_end + 22; ++p) if (fwd[p] >= 4) return false;
+        return true;
+    }
+}
+
 inline void calibrate_physics_baselines(
     const std::vector<ContigInput>& contigs,
     BoundarySuite& bnd
@@ -532,7 +556,7 @@ inline void fit_boundary_models_from_genes(
                 for (size_t e = 0; e + 1 < sex.size(); ++e) {
                     uint32_t dp = sex[e].second;
                     uint32_t ap = (sex[e + 1].first >= 2) ? (sex[e + 1].first - 2) : 0;
-                    if (dp + 2 <= L && ap + 2 <= L && ap > dp + 10) {
+                    if (dp + 2 <= L && ap + 2 <= L && ap > dp + 10 && splice_wams_clean(seq.data(), L, dp, ap)) {
                         uint8_t d0 = seq[dp], d1 = seq[dp + 1], a0 = seq[ap], a1 = seq[ap + 1];
                         if (d0 == 2 && d1 == 3 && a0 == 0 && a1 == 2) {
                             cnt_gt += 1.0;
@@ -1382,7 +1406,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             for (size_t bi = 0; bi < pick_blks.size(); ++bi) {
                 const auto& b = pick_blks[bi];
                 std::vector<uint8_t> sl(contigs[b.ci].seq.begin() + b.off, contigs[b.ci].seq.begin() + b.off + b.len);
-                n_contigs.push_back({contigs[b.ci].name, euler_dinuc_shuffle(sl, 777777ULL + rep * 104729ULL + bi * 997ULL, 2000), {}, {}});
+                n_contigs.push_back({contigs[b.ci].name, euler_dinuc_shuffle(sl, (777777ULL ^ cfg.seed) + rep * 104729ULL + bi * 997ULL, 2000), {}, {}});
             }
             if (!n_contigs.empty() && n_acgt_tot > 0) {
                 size_t NNC = n_contigs.size();
@@ -1589,7 +1613,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             const size_t L = fwd.size();
             if (L <= CHUNK + DATA_OV) {
                 bool has_acgt = false;
-                for (size_t q = 0; q < L; q += 64) if (fwd[q] < 4) { has_acgt = true; break; }
+                for (size_t q = 0; q < L; ++q) if (fwd[q] < 4) { has_acgt = true; break; }
                 if (has_acgt) {
                     tasks.push_back({ci, false, 0, L, 0, L});
                     tasks.push_back({ci, true,  0, L, 0, L});
@@ -1600,7 +1624,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     size_t wlo = (core_lo > DATA_OV) ? (core_lo - DATA_OV) : 0;
                     size_t whi = std::min(L, core_hi + DATA_OV);
                     bool has_acgt = false;
-                    for (size_t q = wlo; q < whi; q += 128) if (fwd[q] < 4) { has_acgt = true; break; }
+                    for (size_t q = wlo; q < whi; ++q) if (fwd[q] < 4) { has_acgt = true; break; }
                     if (has_acgt) {
                         // Push + and mirrored - strand mates adjacent so stratified EM always pairs opposite strands!
                         tasks.push_back({ci, false, wlo, whi, core_lo, core_hi});
@@ -1616,20 +1640,32 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         std::vector<DecodeTask> fa, fb;
         constexpr size_t SLICE_LEN = 500000;
         constexpr size_t MAX_SLICES = 16;
-        struct SliceInfo { size_t ci, lo, hi; };
+        struct SliceInfo { size_t ci, lo, hi, acgt; };
+        auto count_acgt_span = [&](size_t ci, size_t lo, size_t hi) -> size_t {
+            const auto& sq = contigs[ci].seq;
+            size_t n = 0;
+            for (size_t q = lo; q < hi; ++q) if (sq[q] < 4) ++n;
+            return n;
+        };
         std::vector<SliceInfo> slices;
-        if (total_bp <= SLICE_LEN * MAX_SLICES) {
+        if (total_acgt <= SLICE_LEN * MAX_SLICES) {
             for (size_t ci = 0; ci < NC; ++ci) {
                 size_t L = contigs[ci].seq.size();
                 if (L < 500) continue;
                 size_t half = L / 2;
                 if (L <= SLICE_LEN) {
-                    slices.push_back({ci, 0, half});
-                    slices.push_back({ci, half, L});
+                    size_t a0 = count_acgt_span(ci, 0, half);
+                    size_t a1 = count_acgt_span(ci, half, L);
+                    if (a0 >= 250 && a1 >= 250) {
+                        slices.push_back({ci, 0, half, a0});
+                        slices.push_back({ci, half, L, a1});
+                    }
                 } else {
                     for (size_t off = 0; off < L; off += SLICE_LEN) {
                         size_t hi = std::min(L, off + SLICE_LEN);
-                        if (hi - off >= 500) slices.push_back({ci, off, hi});
+                        if (hi - off < 500) continue;
+                        size_t a = count_acgt_span(ci, off, hi);
+                        if (a >= 500) slices.push_back({ci, off, hi, a});
                     }
                 }
             }
@@ -1640,12 +1676,11 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 for (size_t off = 0; off < L; off += SLICE_LEN) {
                     size_t hi = std::min(L, off + SLICE_LEN);
                     if (hi - off < 2000) continue;
-                    size_t nn = 0;
-                    for (size_t q = off; q < hi; q += 64) if (contigs[ci].seq[q] < 4) ++nn;
-                    if (nn * 64 * 2 >= (hi - off)) avail.push_back({ci, off, hi});
+                    size_t a = count_acgt_span(ci, off, hi);
+                    if (a >= 2000) avail.push_back({ci, off, hi, a});
                 }
             }
-            slices = sample_blocks_proportional(avail, SLICE_LEN * MAX_SLICES, [](const SliceInfo& s) { return s.hi - s.lo; });
+            slices = sample_blocks_proportional(avail, SLICE_LEN * MAX_SLICES, [](const SliceInfo& s) { return s.acgt; });
         }
         for (size_t k = 0; k < slices.size(); ++k) {
             const auto& sl = slices[k];
@@ -1656,6 +1691,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         }
         return {std::move(fa), std::move(fb)};
     };
+
+    std::unordered_map<std::string, size_t> ctg_idx_map;
+    ctg_idx_map.reserve(NC * 2);
+    for (size_t ci = 0; ci < NC; ++ci) ctg_idx_map[contigs[ci].name] = ci;
 
     // 3. Stage 1: Two-fold out-of-fold splicing regime selection
     IntronModel im;
@@ -1702,7 +1741,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             fit_boundary_models_from_genes(contigs, g0_a, bnd0_from_a, false, false, gcode);
             fit_boundary_models_from_genes(contigs, g0_b, bnd0_from_b, false, false, gcode);
             size_t probe_bp = 0, probe_cds = 0;
-            for (const auto& tk : fold_a) probe_bp += (tk.win_hi - tk.win_lo);
+            for (const auto& tk : fold_a) { const auto& sq = contigs[tk.ci].seq; size_t fL = sq.size(); size_t q0 = tk.is_minus ? (fL - tk.win_hi) : tk.win_lo; size_t q1 = tk.is_minus ? (fL - tk.win_lo) : tk.win_hi; for (size_t q = q0; q < q1; ++q) if (sq[q] < 4) ++probe_bp; }
             for (const auto& g : g0_a) for (const auto& [s, e] : g.exons) probe_cds += (e - s);
             for (const auto& g : g0_b) for (const auto& [s, e] : g.exons) probe_cds += (e - s);
             double probe_nc = std::max(0.08 * double(probe_bp), double(probe_bp) - 0.5 * double(probe_cds));
@@ -1728,9 +1767,13 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 for (const auto& g : fg) {
                     if (g.score_nats < 8.0) continue;
                     clean.push_back(g);
+                    auto nit_c = ctg_idx_map.find(g.chrom);
                     for (size_t e = 0; e + 1 < g.exons.size(); ++e) {
                         int d = int(g.exons[e + 1].first) - int(g.exons[e].second);
-                        if (d >= 20) il.push_back({d, 1.0});
+                        if (d >= 20) {
+                            if (nit_c != ctg_idx_map.end() && !gene_intron_wams_clean(contigs[nit_c->second].seq, g.strand == '-', g.exons[e].second, g.exons[e + 1].first)) continue;
+                            il.push_back({d, 1.0});
+                        }
                     }
                 }
                 fbnd = bnd1_init;
@@ -1793,7 +1836,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             size_t pi = (k * n_pairs) / keep_pairs;
             size_t ti0 = pi * 2;
             em_tasks.push_back(all_tasks[ti0]);
-            em_bp_tot += (all_tasks[ti0].keep_hi - all_tasks[ti0].keep_lo);
+            { const auto& sq = contigs[all_tasks[ti0].ci].seq; for (size_t q = all_tasks[ti0].keep_lo; q < all_tasks[ti0].keep_hi; ++q) if (sq[q] < 4) ++em_bp_tot; }
             if (ti0 + 1 < all_tasks.size()) em_tasks.push_back(all_tasks[ti0 + 1]);
         }
     }
@@ -1819,31 +1862,36 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         // Uniform stratified decoy M-step purity calibration (up to 4 Mb, wired to cfg.fdr_q)
         double mstep_tau = 6.0;
         {
-            struct MSlice { size_t ci; size_t off; size_t len; };
+            struct MSlice { size_t ci; size_t off; size_t len; size_t acgt; };
             std::vector<MSlice> mslices;
             size_t m_dec_bp = 0;
             constexpr size_t SLEN = 262144;
             constexpr size_t N_STRATA = 16;
-            if (total_bp <= SLEN * N_STRATA) {
+            if (total_acgt <= SLEN * N_STRATA) {
                 for (size_t ci = 0; ci < NC; ++ci) {
-                    if (contigs[ci].seq.size() < 2000) continue;
-                    mslices.push_back({ci, 0, contigs[ci].seq.size()});
-                    m_dec_bp += contigs[ci].seq.size();
+                    const auto& sq = contigs[ci].seq;
+                    if (sq.size() < 2000) continue;
+                    size_t a = 0;
+                    for (uint8_t b : sq) if (b < 4) ++a;
+                    if (a < 1000) continue;
+                    mslices.push_back({ci, 0, sq.size(), a});
+                    m_dec_bp += a;
                 }
             } else {
                 std::vector<MSlice> avail;
                 for (size_t ci = 0; ci < NC; ++ci) {
-                    size_t L = contigs[ci].seq.size();
+                    const auto& sq = contigs[ci].seq;
+                    size_t L = sq.size();
                     for (size_t off = 0; off < L; off += SLEN) {
                         size_t len = std::min(SLEN, L - off);
                         if (len < 2000) continue;
-                        size_t non_n = 0;
-                        for (size_t q = off; q < off + len; q += 64) if (contigs[ci].seq[q] < 4) ++non_n;
-                        if (non_n * 64 * 2 >= len) avail.push_back({ci, off, len});
+                        size_t a = 0;
+                        for (size_t q = off; q < off + len; ++q) if (sq[q] < 4) ++a;
+                        if (a >= 1000) avail.push_back({ci, off, len, a});
                     }
                 }
-                mslices = sample_blocks_proportional(avail, SLEN * N_STRATA, [](const MSlice& m) { return m.len; });
-                for (const auto& m : mslices) m_dec_bp += m.len;
+                mslices = sample_blocks_proportional(avail, SLEN * N_STRATA, [](const MSlice& m) { return m.acgt; });
+                for (const auto& m : mslices) m_dec_bp += m.acgt;
             }
             if (!mslices.empty() && m_dec_bp > 0 && !clean_it.empty()) {
                 std::vector<std::vector<double>> per_md(mslices.size() * 2);
@@ -1853,7 +1901,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                     bool is_m = (ti % 2 == 1);
                     const auto& ms = mslices[si];
                     std::vector<uint8_t> sl(contigs[ms.ci].seq.begin() + ms.off, contigs[ms.ci].seq.begin() + ms.off + ms.len);
-                    auto shuf = euler_dinuc_shuffle(sl, 99991ULL + si * 131ULL + it * 17ULL, 2000);
+                    auto shuf = euler_dinuc_shuffle(sl, (99991ULL ^ cfg.seed) + si * 131ULL + it * 17ULL, 2000);
                     auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
                     auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
                     const auto mbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
@@ -1900,9 +1948,14 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 if (rf > 0.30f) continue;
             }
             train_genes.push_back(g);
+            auto nit_s2 = ctg_idx_map.find(g.chrom);
             for (size_t e = 0; e + 1 < g.exons.size(); ++e) {
                 int il = int(g.exons[e + 1].first) - int(g.exons[e].second);
-                if (il >= 20) { intron_lens.push_back({il, 1.0}); ++n_introns; }
+                if (il >= 20) {
+                    if (nit_s2 == ctg_idx_map.end() || gene_intron_wams_clean(contigs[nit_s2->second].seq, g.strand == '-', g.exons[e].second, g.exons[e + 1].first)) {
+                        intron_lens.push_back({il, 1.0}); ++n_introns;
+                    }
+                }
                 if (e > 0) {
                     int el = int(g.exons[e].second) - int(g.exons[e].first);
                     if (el >= 12) internal_ex_lens.push_back(el);
@@ -2179,7 +2232,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             const auto& ds = dslices[ti / 2];
             bool is_m = (ti % 2 == 1);
             std::vector<uint8_t> sl(contigs[ds.ci].seq.begin() + ds.off, contigs[ds.ci].seq.begin() + ds.off + ds.len);
-            auto shuf = euler_dinuc_shuffle(sl, 20261215ULL + ds.ci * 1337ULL + ds.off, 2000);
+            auto shuf = euler_dinuc_shuffle(sl, (20261215ULL ^ cfg.seed) + ds.ci * 1337ULL + ds.off, 2000);
             auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
             auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
             const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
