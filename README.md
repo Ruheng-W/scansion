@@ -13,7 +13,7 @@ SCANSION (v1.4.3) annotates protein-coding genes directly from raw genomic FASTA
 ### What's New in v1.4.3
 
 - **Variance-matched Chernoff/KL tandem threshold:** Replaces the 0.58 Gaussian tandem trigger and 0.94 clamp with a composition-exact KL-divergence bound (`N_eff * D_KL(q || pm) = log(12 * 1e5)`), reducing false tandem triggers inside coding exons.
-- **Broad accuracy lift with zero null regressions:** In paired 12-genome full-assembly benchmarks vs v1.4.2, mean accuracy rises +1.00 pp exon F1 and +0.75 pp gene F1 (blind human chr21 +4.75 exon, blind *N. crassa* +3.04/+3.81, *S. cerevisiae* +1.75/+1.35, human chr22 +0.91, *D. melanogaster* +0.89; 0 false genes on standard and tandem nulls).
+- **Broad accuracy lift with zero false genes on standard nulls:** In paired 12-genome full-assembly benchmarks vs v1.4.2, mean accuracy rises +1.00 pp exon F1 and +0.75 pp gene F1 (blind human chr21 +4.75 exon, blind *N. crassa* +3.04/+3.81, *S. cerevisiae* +1.75/+1.35, human chr22 +0.91, *D. melanogaster* +0.89; 0 false genes on all 5 standard nulls; see Honest Limitations for degraded coding-period repeats).
 - **Diagnostic JSON parity:** `AnnotationDiagnostics` and CLI `--diag-json` now preserve `termination_reason` verbatim from `scansion-core`.
 
 ### What's New in v1.4.0
@@ -186,6 +186,7 @@ The first four genomes were originally held out in v1.0.0; the bottom three were
 5. **Prokaryote specialist gap:** On standard-code bacteria, SCANSION trails Prodigal by 0.2–2.9 gene F1 (on Code-4 *M. genitalium*, SCANSION hits 91.9 vs default Prodigal 17.8 and `-g 4` Prodigal 90.0).
 6. **Small dips on evidence-guided *S. pombe* and *B. theta*:** Evidence-guided *S. pombe* (+RNA) dipped slightly from 90.2 to 89.6 exon F1, and *B. thetaiotaomicron* moved from 85.2 to 84.6 gene F1. GeneMark-ES was not benchmarked because it is license-gated.
 7. **Zero tuning knobs (not strictly zero constants):** Fixed numerical and regularization constants remain inside the C++ core (listed below). Very short contigs (< 30–100 kb) with fewer than ~20 confident genes return 0 genes; one genetic code and splicing decision is applied per run, emitting one CDS isoform per locus.
+8. **Degraded coding-period repeats:** On 500 kb synthetic arrays, AT 65%, AT 72%, AATG 70%, and CAG 75% call 0 genes in both versions. On five degraded coding-period arrays (v1.4.3 vs v1.4.2): CAG 60% 83 vs 95, CAG 65% 46 vs 50, GAA 70% 173 vs 177, CAG 70% 192 vs 137, and CGGCAG 70% 670 vs 28 (the latter two sit near the 0.6757 KL boundary).
 
 <details>
 <summary>Fixed internal constants (v1.4.3)</summary>
