@@ -7,6 +7,7 @@
 #define _FILE_OFFSET_BITS 64
 #endif
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 static_assert(sizeof(off_t) >= 8, "SCANSION requires 64-bit off_t for streaming universal bundles");
@@ -51,7 +52,8 @@ struct EngineConfig {
     bool allow_partial = true;
     int gcode_table = 0;         // 0 = auto-detect (1/4/6), else explicit table (1, 4, 6, 11)
     std::string universal_plan_dir;   // Internal: dump canonical metadata, base sites, and Stage-3 decoy slices
-    std::string universal_apply_dir;  // Internal: apply neural site + frame-body potentials symmetrically to contigs & decoys
+    std::string universal_apply_dir;
+    std::string universal_hook_dir;  // Internal: apply neural site + frame-body potentials symmetrically to contigs & decoys
 };
 
 struct EngineDiagnostics {
@@ -400,6 +402,17 @@ inline bool gene_intron_wams_clean(const std::vector<uint8_t>& fwd, bool is_minu
     }
 }
 
+inline size_t acgt_coprime_step(size_t total_acgt, size_t denom, size_t floor_v = 1) {
+    size_t st = std::max<size_t>(floor_v, total_acgt / std::max<size_t>(1, denom));
+    if (st % 3 == 0) ++st;
+    return st;
+}
+inline size_t count_all_acgt(const std::vector<ContigInput>& contigs) {
+    size_t n = 0;
+    for (const auto& c : contigs) for (uint8_t b : c.seq) if (b < 4) ++n;
+    return n;
+}
+
 inline void calibrate_physics_baselines(
     const std::vector<ContigInput>& contigs,
     BoundarySuite& bnd
@@ -407,9 +420,8 @@ inline void calibrate_physics_baselines(
     double u1_sum = 0.0, u1_n = 0.0;
     double ppt_sum = 0.0, ppt_n = 0.0;
     double rbs_sum = 0.0, rbs_n = 0.0;
-    size_t total_bp = 0;
-    for (const auto& c : contigs) total_bp += c.seq.size();
-    size_t step = std::max<size_t>(1, (total_bp * 2) / 60000);
+    const size_t total_acgt_bg = count_all_acgt(contigs);
+    const size_t step = std::max<size_t>(1, (total_acgt_bg * 2) / 60000);
 
     std::vector<std::array<uint8_t, 128>> sampled_gt, sampled_ag;
     sampled_gt.reserve(10000); sampled_ag.reserve(10000);
@@ -596,9 +608,9 @@ inline void fit_boundary_models_from_genes(
     }
 
     // Merge local gene windows for matched-isochore negative sampling
-    size_t total_local_bp = 0, total_bp = 0;
+    size_t total_local_bp = 0;
+    const size_t total_acgt_cal = count_all_acgt(contigs);
     for (size_t ci = 0; ci < NC; ++ci) {
-        total_bp += contigs[ci].seq.size();
         for (int st = 0; st < 2; ++st) {
             auto& gw = pos_sets[ci][st].gene_wins;
             if (gw.empty()) continue;
@@ -613,8 +625,8 @@ inline void fit_boundary_models_from_genes(
             for (const auto& iv : gw) total_local_bp += (iv.second - iv.first);
         }
     }
-    size_t glob_step = std::max<size_t>(1, (total_bp * 2) / 20000);
-    size_t loc_step  = (total_local_bp > 0) ? std::max<size_t>(1, total_local_bp / 45000) : 1;
+    const size_t glob_step = acgt_coprime_step(total_acgt_cal * 2, 20000, 1);
+    const size_t loc_step  = (total_local_bp > 0) ? acgt_coprime_step(total_local_bp, 45000, 1) : 1;
 
     // Sample background WAM negatives (70% matched-isochore local + 30% global) using tiny local slices (ZERO full RC!)
     for (size_t ci = 0; ci < NC; ++ci) {
@@ -713,8 +725,9 @@ inline void fit_boundary_models_from_genes(
         if (tot_pos < 40) return;
 
         size_t pos_stride = std::max<size_t>(1, tot_pos / MAX_POS_CAL);
-        size_t neg_glob_step = std::max<size_t>(12, (total_bp * 2) / (MAX_NEG_CAL * 4 + 1));
-        size_t neg_loc_step  = (total_local_bp > 0) ? std::max<size_t>(3, total_local_bp / (MAX_NEG_CAL * 10 + 1)) : 12;
+        if (pos_stride % 3 == 0) ++pos_stride;
+        const size_t neg_glob_step = acgt_coprime_step(total_acgt_cal * 2, MAX_NEG_CAL * 4 + 1, 13);
+        const size_t neg_loc_step  = (total_local_bp > 0) ? acgt_coprime_step(total_local_bp, MAX_NEG_CAL * 10 + 1, 4) : 13;
 
         // Pass 1: Build out-of-fold WAMs per contig using tiny 48-bp slices (0 RAM!)
         for (size_t ci = 0; ci < NC; ++ci) {
@@ -1094,6 +1107,7 @@ struct UniversalBundle {
     double w_acceptor = 0.0;
     double w_start = 0.0;
     double l_cds = 0.0;
+    double base_body_scale = 1.0;
     double quant_scale = 8.0;
     bool floor_off = false;
     struct Rec { uint32_t p; float s; };
@@ -1110,6 +1124,17 @@ struct UniversalBundle {
         PReadFile() = default;
         PReadFile(const PReadFile&) = delete;
         PReadFile& operator=(const PReadFile&) = delete;
+    PReadFile& operator=(PReadFile&& o) noexcept {
+        if (this != &o) {
+            close();
+#ifdef _WIN32
+            fp = o.fp; o.fp = nullptr;
+#else
+            fd = o.fd; o.fd = -1;
+#endif
+        }
+        return *this;
+    }
         PReadFile(PReadFile&& o) noexcept {
 #ifdef _WIN32
             fp = o.fp; o.fp = nullptr;
@@ -1175,7 +1200,8 @@ struct UniversalBundle {
     UniversalBundle() = default;
     UniversalBundle(const UniversalBundle&) = delete;
     UniversalBundle& operator=(const UniversalBundle&) = delete;
-    UniversalBundle(UniversalBundle&& o) noexcept = default;
+    UniversalBundle(UniversalBundle&&) noexcept = default;
+    UniversalBundle& operator=(UniversalBundle&&) noexcept = default;
 
     static UniversalBundle load(const std::string& dir) {
         UniversalBundle ub;
@@ -1193,6 +1219,7 @@ struct UniversalBundle {
                     else if (k == "w_splice") { ub.w_donor = val; ub.w_acceptor = val; }
                     else if (k == "w_start") ub.w_start = val;
                     else if (k == "l_cds") ub.l_cds = val;
+                    else if (k == "base_body_scale") ub.base_body_scale = std::clamp(val, 0.0, 1.0);
                     else if (k == "quant_scale") ub.quant_scale = std::max(1.0, val);
                     else if (k == "floor_off") ub.floor_off = (val != 0.0);
                 }
@@ -1365,7 +1392,8 @@ struct UniversalBundle {
 inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const EngineConfig& cfg) {
     auto t0 = std::chrono::steady_clock::now();
     AnnotateOutput out;
-    const UniversalBundle ub = UniversalBundle::load(cfg.universal_apply_dir);
+    UniversalBundle ub = UniversalBundle::load(cfg.universal_apply_dir);
+    const std::string plan_dir = !cfg.universal_hook_dir.empty() ? cfg.universal_hook_dir : cfg.universal_plan_dir;
 
     // Exact Strand-Orientation & Contig-Order Canonicalization (v1.4.5):
     //   1. Bring each contig to canonical orientation min_lex(seq, revcomp(seq)), swapping ev_plus <-> ev_minus
@@ -1853,7 +1881,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         }
     }
     {
-        size_t bg_step = std::max<size_t>(1, (total_bp * 2) / 50000);
+        const size_t bg_step = acgt_coprime_step(total_acgt * 2, 50000, 1);
         for (size_t ci = 0; ci < NC; ++ci) {
             const auto& fwd = contigs[ci].seq;
             const size_t L = fwd.size();
@@ -1942,7 +1970,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             auto wpll = full_ev.rasterize_prot_codon_ll(tk.win_lo, tk.win_hi);
             const std::array<std::vector<float>, 3>* pll_ptr = (!wpll[0].empty()) ? &wpll : nullptr;
 
-            auto pref = cm.build_prefix_sums(wseq, wgc, bg, wtan, pll_ptr, &wdm, gcode);
+            const double bbs_u = (apply_univ && ub.active && ub.l_cds > 0.0) ? ub.base_body_scale : 1.0;
+            auto pref = cm.build_prefix_sums(wseq, wgc, bg, wtan, pll_ptr, &wdm, gcode, bbs_u);
             auto events = extract_sparse_events(wseq, bs, wev, im_use.enabled, bs.allow_alt_starts, use_iir, gcode);
             if (apply_univ && ub.active) {
                 const std::string cid = "C" + std::to_string(tk.ci);
@@ -2227,21 +2256,43 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     bool stratified_em = false;
     size_t em_bp_tot = total_acgt;
     constexpr size_t EM_STRAT_TRIGGER = 150000000; // 150 Mb (triggers on >150 Mb genomes: human/maize/wheat)
-    constexpr size_t EM_TARGET_TILES = 32;        // ~16 core 4 Mb tiles x 2 strands = ~64 Mb!
-    if (total_acgt > EM_STRAT_TRIGGER && all_tasks.size() > EM_TARGET_TILES) {
-        stratified_em = true;
-        em_tasks.clear();
-        em_tasks.reserve(EM_TARGET_TILES);
-        // Select pairs of (+, -) tasks evenly spaced across all_tasks
+    constexpr size_t EM_TARGET_BP = 64000000;     // 64 Mb total ACGT across evenly-spaced (+/-) task pairs (fragmentation-invariant!)
+    if (total_acgt > EM_STRAT_TRIGGER) {
         size_t n_pairs = all_tasks.size() / 2;
-        size_t keep_pairs = std::max<size_t>(1, EM_TARGET_TILES / 2);
-        em_bp_tot = 0;
-        for (size_t k = 0; k < keep_pairs; ++k) {
-            size_t pi = ((2 * k + 1) * n_pairs) / (2 * keep_pairs);
-            size_t ti0 = pi * 2;
-            em_tasks.push_back(all_tasks[ti0]);
-            { const auto& sq = contigs[all_tasks[ti0].ci].seq; for (size_t q = all_tasks[ti0].keep_lo; q < all_tasks[ti0].keep_hi; ++q) if (sq[q] < 4) ++em_bp_tot; }
-            if (ti0 + 1 < all_tasks.size()) em_tasks.push_back(all_tasks[ti0 + 1]);
+        std::vector<size_t> pair_acgt(n_pairs, 0);
+        size_t tot_avail = 0;
+        for (size_t p = 0; p < n_pairs; ++p) {
+            const auto& t = all_tasks[2 * p];
+            const auto& sq = contigs[t.ci].seq;
+            size_t ac = 0;
+            for (size_t q = t.keep_lo; q < t.keep_hi; ++q) if (sq[q] < 4) ++ac;
+            pair_acgt[p] = ac;
+            tot_avail += ac;
+        }
+        if (tot_avail > EM_TARGET_BP && n_pairs > 0) {
+            stratified_em = true;
+            em_tasks.clear();
+            em_bp_tot = 0;
+            const double avg_bp = double(tot_avail) / double(n_pairs);
+            size_t keep_pairs = std::min(n_pairs, std::max<size_t>(1, size_t(std::ceil(double(EM_TARGET_BP) / std::max(1.0, avg_bp)))));
+            std::vector<uint8_t> picked(n_pairs, 0);
+            for (size_t k = 0; k < keep_pairs; ++k) {
+                size_t pi = ((2 * k + 1) * n_pairs) / (2 * keep_pairs);
+                if (!picked[pi]) {
+                    picked[pi] = 1;
+                    em_bp_tot += pair_acgt[pi];
+                    em_tasks.push_back(all_tasks[pi * 2]);
+                    if (pi * 2 + 1 < all_tasks.size()) em_tasks.push_back(all_tasks[pi * 2 + 1]);
+                }
+            }
+            for (size_t pi = 0; pi < n_pairs && em_bp_tot < EM_TARGET_BP; ++pi) {
+                if (!picked[pi] && pair_acgt[pi] > 0) {
+                    picked[pi] = 1;
+                    em_bp_tot += pair_acgt[pi];
+                    em_tasks.push_back(all_tasks[pi * 2]);
+                    if (pi * 2 + 1 < all_tasks.size()) em_tasks.push_back(all_tasks[pi * 2 + 1]);
+                }
+            }
         }
     }
 
@@ -2601,13 +2652,14 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     diag.alt_starts_enabled = bnd.allow_alt_starts;
     diag.operon_overlap_enabled = operon_ov;
 
-    // 5. Stage 3: Stratified Shuffled-Decoy Score Cutoff Calibration (evenly across all contigs, scales up to 128 Mb!)
+    // 5. Stage 3: Stratified Shuffled-Decoy Score Cutoff Calibration (evenly across all contigs, capped at 10 Mb ACGT)
     size_t decoy_bp = 0;
-    const size_t MAX_DECOY_BP = (total_acgt > 500000000) ? 128000000 : 65000000;
+    const size_t MAX_DECOY_BP = 10000000;
+    struct DecSlice { size_t ci; size_t off; size_t len; size_t acgt; };
+    std::vector<DecSlice> dslices;
     std::vector<double> decoy_scores;
     {
-        struct DecSlice { size_t ci; size_t off; size_t len; size_t acgt; };
-        std::vector<DecSlice> avail_ds, dslices;
+        std::vector<DecSlice> avail_ds;
         constexpr size_t DCHUNK = 2000000; // 2 Mb stratified chunks across the entire genome!
         for (size_t ci = 0; ci < NC; ++ci) {
             const auto& sq = contigs[ci].seq;
@@ -2631,8 +2683,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             kn_dec.init(im);
             kn_dec_ptr = &kn_dec;
         }
-        if (!cfg.universal_plan_dir.empty()) {
-            const std::string dfp = cfg.universal_plan_dir + "/decoy_slices.fa";
+        if (!plan_dir.empty()) {
+            const std::string dfp = plan_dir + "/decoy_slices.fa";
             std::FILE* df = std::fopen(dfp.c_str(), "wb");
             if (!df) throw std::runtime_error("Universal plan: failed to open " + dfp);
             static const char B2C[5] = {'A', 'C', 'G', 'T', 'N'};
@@ -2663,7 +2715,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
                 auto dtand = compute_tandem_logp(dseq, &dgc.gc_bin, &dbpm);
                 StrandEvidence empty_ev;
-                auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode);
+                const double dbbs_u = (ub.active && ub.l_cds > 0.0) ? ub.base_body_scale : 1.0;
+                auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode, dbbs_u);
                 auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
                 if (ub.active) {
                     const std::string did = "D" + std::to_string(di);
@@ -2723,7 +2776,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         }
     }
 
-    if (!cfg.universal_plan_dir.empty()) {
+    if (!plan_dir.empty()) {
         auto must_write = [](std::FILE* f, const void* buf, size_t sz, size_t n, const std::string& p) {
             if (n > 0 && std::fwrite(buf, sz, n, f) != n) {
                 std::fclose(f);
@@ -2731,7 +2784,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             }
         };
         {
-            const std::string mp = cfg.universal_plan_dir + "/canon_meta.json";
+            const std::string mp = plan_dir + "/canon_meta.json";
             std::FILE* mf = std::fopen(mp.c_str(), "wb");
             if (!mf) throw std::runtime_error("Universal plan: failed to open " + mp);
             if (std::fprintf(mf, "{\n  \"gcode\": %d,\n  \"splicing_on\": %s,\n  \"rbs_on\": %s,\n  \"has_global_coding\": %s,\n  \"n_genes_final\": %zu,\n  \"contigs\": [\n",
@@ -2751,7 +2804,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             }
         }
         {
-            const std::string gp = cfg.universal_plan_dir + "/canon_base_genes.tsv";
+            const std::string gp = plan_dir + "/canon_base_genes.tsv";
             std::FILE* gf = std::fopen(gp.c_str(), "wb");
             if (!gf) throw std::runtime_error("Universal plan: failed to open " + gp);
             std::unordered_map<std::string, size_t> c2i;
@@ -2770,8 +2823,132 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             if (std::fclose(gf) != 0) throw std::runtime_error("Universal plan: close failed for " + gp);
         }
         if (has_global_coding && !out.genes.empty()) {
+            struct BCalRec { uint32_t ci; uint8_t si; uint8_t fr; uint8_t y; uint8_t pad; uint32_t pos; float base_llr; };
+            std::vector<BCalRec> bcal;
+            std::unordered_map<std::string, size_t> c2idx;
+            for (size_t ci = 0; ci < NC; ++ci) c2idx[contigs[ci].name] = ci;
+            std::vector<std::vector<const PredictedGene*>> g_by_cs(NC * 2);
+            for (const auto& g : out.genes) {
+                auto itc = c2idx.find(g.chrom);
+                if (itc != c2idx.end() && !g.exons.empty())
+                    g_by_cs[itc->second * 2 + (g.strand == '-' ? 1 : 0)].push_back(&g);
+            }
+            const size_t g_stride = std::max<size_t>(1, out.genes.size() / 2000);
+            size_t g_seen = 0;
+            for (size_t ci = 0; ci < NC; ++ci) {
+                const size_t L = contigs[ci].seq.size();
+                if (L < 400) continue;
+                for (int si = 0; si < 2; ++si) {
+                    const auto& glist = g_by_cs[ci * 2 + si];
+                    if (glist.empty()) continue;
+                    const bool is_m = (si == 1);
+                    std::vector<uint8_t> rc_buf, rep_rc;
+                    const std::vector<uint8_t>& sq = is_m ? (rc_buf = revcomp_seq(contigs[ci].seq)) : contigs[ci].seq;
+                    const std::vector<uint8_t>* rp = nullptr;
+                    if (!drep_plus[ci].empty()) {
+                        if (is_m) { rep_rc.assign(drep_plus[ci].rbegin(), drep_plus[ci].rend()); rp = &rep_rc; }
+                        else rp = &drep_plus[ci];
+                    }
+                    std::vector<const PredictedGene*> picked;
+                    for (const PredictedGene* gp : glist) {
+                        if ((g_seen++ % g_stride) == 0) picked.push_back(gp);
+                    }
+                    if (picked.empty()) continue;
+                    struct GSpan { uint32_t lo; uint32_t hi; const PredictedGene* g; };
+                    std::vector<GSpan> gsp;
+                    for (const PredictedGene* gp : picked) {
+                        uint32_t s0 = is_m ? uint32_t(L - gp->exons.back().second) : uint32_t(gp->exons.front().first);
+                        uint32_t e0 = is_m ? uint32_t(L - gp->exons.front().first) : uint32_t(gp->exons.back().second);
+                        gsp.push_back({s0, e0, gp});
+                    }
+                    std::sort(gsp.begin(), gsp.end(), [](const GSpan& a, const GSpan& b){ return a.lo < b.lo; });
+                    size_t idx_g = 0;
+                    while (idx_g < gsp.size()) {
+                        const size_t wlo = (gsp[idx_g].lo > 4096) ? (gsp[idx_g].lo - 4096) : 0;
+                        const size_t whi = std::min(L, wlo + 4194304);
+                        std::vector<uint8_t> wseq(sq.begin() + wlo, sq.begin() + whi);
+                        auto wgc = compute_local_gc_bins_from_edges(wseq, gc_plus[0].bin_edges, n_gc_bins);
+                        const auto wbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+                        auto wtand = compute_tandem_logp(wseq, &wgc.gc_bin, &wbpm);
+                        std::vector<uint8_t> wrep;
+                        const std::vector<uint8_t>* wrp = nullptr;
+                        if (rp) { wrep.assign(rp->begin() + wlo, rp->begin() + whi); wrp = &wrep; }
+                        auto wpref = cod_model.build_prefix_sums(wseq, wgc, bg, wtand, nullptr, wrp, gcode);
+                        auto eval_win60 = [&](size_t gpos, int f) -> float {
+                            if (gpos < wlo || gpos + 60 > whi) return 0.0f;
+                            const size_t lp = gpos - wlo;
+                            if (lp < size_t(f)) return 0.0f;
+                            const size_t k0 = (lp - size_t(f)) / 3;
+                            const size_t k1 = k0 + 20;
+                            if (k1 >= wpref.pref[f].size()) return 0.0f;
+                            return float(wpref.pref[f][k1] - wpref.pref[f][k0]);
+                        };
+                        auto is_stop_free60 = [&](size_t gpos) -> bool {
+                            if (gpos < wlo || gpos + 60 > whi) return false;
+                            const size_t lp = gpos - wlo;
+                            for (size_t o = 0; o < 60; o += 3) {
+                                uint8_t a = wseq[lp + o], b = wseq[lp + o + 1], c = wseq[lp + o + 2];
+                                if (a >= 4 || b >= 4 || c >= 4 || is_stop_idx((a << 4) | (b << 2) | c, gcode)) return false;
+                            }
+                            return true;
+                        };
+                        while (idx_g < gsp.size() && gsp[idx_g].hi + 600 <= whi) {
+                            const PredictedGene* gp = gsp[idx_g].g;
+                            uint32_t best_a = 0, best_b = 0, best_f = 0;
+                            uint32_t f_acc = 0;
+                            if (!is_m) {
+                                for (const auto& ex : gp->exons) {
+                                    uint32_t len = uint32_t(ex.second - ex.first);
+                                    if (len > best_b - best_a) { best_a = uint32_t(ex.first); best_b = uint32_t(ex.second); best_f = (best_a - (f_acc % 3) + 3) % 3; }
+                                    f_acc += len;
+                                }
+                            } else {
+                                for (auto it_e = gp->exons.rbegin(); it_e != gp->exons.rend(); ++it_e) {
+                                    uint32_t sa = uint32_t(L - it_e->second), sb = uint32_t(L - it_e->first);
+                                    uint32_t len = sb - sa;
+                                    if (len > best_b - best_a) { best_a = sa; best_b = sb; best_f = (best_a - (f_acc % 3) + 3) % 3; }
+                                    f_acc += len;
+                                }
+                            }
+                            if (best_b - best_a >= 90) {
+                                size_t mid = best_a + (best_b - best_a - 60) / 2;
+                                while (mid % 3 != best_f && mid + 60 < best_b) ++mid;
+                                if (mid >= wlo && mid + 60 <= best_b && mid + 60 <= whi && is_stop_free60(mid)) {
+                                    int f_true = int((mid - wlo) % 3);
+                                    bcal.push_back({uint32_t(ci), uint8_t(si), 0, 1, 0, uint32_t(mid), eval_win60(mid, f_true)});
+                                    if (is_stop_free60(mid + 1))
+                                        bcal.push_back({uint32_t(ci), uint8_t(si), 1, 0, 0, uint32_t(mid), eval_win60(mid + 1, (f_true + 1) % 3)});
+                                    if (is_stop_free60(mid + 2))
+                                        bcal.push_back({uint32_t(ci), uint8_t(si), 2, 0, 0, uint32_t(mid), eval_win60(mid + 2, (f_true + 2) % 3)});
+                                }
+                            }
+                            int n_neg_added = 0;
+                            for (size_t off_u = 180; off_u <= 3000 && n_neg_added < 2; off_u += 90) {
+                                if (gsp[idx_g].lo < wlo + off_u + 60) break;
+                                size_t fpos = gsp[idx_g].lo - off_u;
+                                if (is_stop_free60(fpos)) {
+                                    int ff = int((fpos - wlo) % 3);
+                                    bcal.push_back({uint32_t(ci), uint8_t(si), 0, 0, 0, uint32_t(fpos), eval_win60(fpos, ff)});
+                                    ++n_neg_added;
+                                }
+                            }
+                            ++idx_g;
+                        }
+                        if (idx_g < gsp.size() && gsp[idx_g].lo < whi && gsp[idx_g].hi + 600 > whi) ++idx_g;
+                    }
+                }
+            }
+            const std::string bcp = plan_dir + "/base_body_cal.bin";
+            std::FILE* bf = std::fopen(bcp.c_str(), "wb");
+            if (!bf) throw std::runtime_error("Universal plan: failed to open " + bcp);
+            uint32_t nbc = uint32_t(bcal.size());
+            must_write(bf, &nbc, 4, 1, bcp);
+            if (!bcal.empty()) must_write(bf, bcal.data(), sizeof(BCalRec), bcal.size(), bcp);
+            if (std::fclose(bf) != 0) throw std::runtime_error("Universal plan: close failed for " + bcp);
+        }
+        if (has_global_coding && !out.genes.empty()) {
             struct Rec { uint32_t p; float s; };
-            const std::string sp = cfg.universal_plan_dir + "/base_sites.bin";
+            const std::string sp = plan_dir + "/base_sites.bin";
             std::FILE* sf = std::fopen(sp.c_str(), "wb");
             if (!sf) throw std::runtime_error("Universal plan: failed to open " + sp);
             uint32_t nb = 0;
@@ -2835,6 +3012,101 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             if (std::fseek(sf, 0, SEEK_SET) != 0) { std::fclose(sf); throw std::runtime_error("Universal plan: seek failed for " + sp); }
             must_write(sf, &nb, 4, 1, sp);
             if (std::fclose(sf) != 0) throw std::runtime_error("Universal plan: close failed for " + sp);
+        }
+    }
+    if (!cfg.universal_hook_dir.empty()) {
+        seeds.clear(); seeds.shrink_to_fit();
+        decoy_scores.clear(); decoy_scores.shrink_to_fit();
+        std::fprintf(stdout, "UNIVERSAL_PLAN_READY\n");
+        std::fflush(stdout);
+        char cmd_buf[64] = {0};
+        if (std::fgets(cmd_buf, sizeof(cmd_buf), stdin) && std::strncmp(cmd_buf, "APPLY", 5) == 0) {
+            ub = UniversalBundle::load(cfg.universal_hook_dir);
+            auto [full_genes_u, _fsc_u] = decode_tasks(all_tasks, cod_model, bnd, im, operon_ov, true, splicing_on, ub.active);
+            (void)_fsc_u;
+            auto cur_u = resolve_antisense_shadows(deduplicate_seam_overlaps(std::move(full_genes_u)));
+
+            // Symmetric Stage-3 dinucleotide-shuffled decoy scoring reusing the exact dslices written to decoy_slices.fa
+            std::vector<double> dec_sc_u;
+            {
+                std::vector<std::vector<double>> per_ds(dslices.size() * 2);
+                SOEIntronKernel kn_hook;
+                const SOEIntronKernel* kn_h_ptr = nullptr;
+                if (splicing_on && bnd.donor_cal.fitted && bnd.acc_cal.fitted) {
+                    kn_hook.init(im);
+                    kn_h_ptr = &kn_hook;
+                }
+                std::string dec_err_u;
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (size_t ti = 0; ti < dslices.size() * 2; ++ti) {
+                    try {
+                        const size_t di = ti / 2;
+                        const auto& ds = dslices[di];
+                        const bool is_m = (ti % 2 == 1);
+                        std::vector<uint8_t> sl(contigs[ds.ci].seq.begin() + ds.off, contigs[ds.ci].seq.begin() + ds.off + ds.len);
+                        auto shuf = euler_dinuc_shuffle(sl, (20261215ULL ^ cfg.seed) + ds.ci * 1337ULL + ds.off, 2000);
+                        auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
+                        auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
+                        const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+                        auto dtand = compute_tandem_logp(dseq, &dgc.gc_bin, &dbpm);
+                        StrandEvidence empty_ev;
+                        const double dbbs_u = (ub.active && ub.l_cds > 0.0) ? ub.base_body_scale : 1.0;
+                        auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode, dbbs_u);
+                        auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
+                        const std::string dpfx = "D" + std::to_string(di);
+                        const char dst_ch = is_m ? '-' : '+';
+                        if (ub.active) {
+                            ub.apply_to_events(dpfx, dst_ch, 0, dseq.size(), dseq.size(), devents);
+                            ub.apply_to_body(dpfx, dst_ch, 0, dseq.size(), dseq.size(), dpref);
+                        }
+                        auto dres = (kn_h_ptr != nullptr)
+                            ? decode_strand_fb_mea("decoy", dst_ch, dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_h_ptr, nullptr, nullptr, (ub.active && ub.floor_off))
+                            : decode_strand_exact("decoy", dst_ch, dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
+                        for (const auto& g : dres.genes) per_ds[ti].push_back(g.score_nats);
+                    } catch (const std::exception& ex) {
+                        #pragma omp critical
+                        { if (dec_err_u.empty()) dec_err_u = ex.what(); }
+                    }
+                }
+                if (!dec_err_u.empty()) throw std::runtime_error(dec_err_u);
+                for (const auto& v : per_ds) dec_sc_u.insert(dec_sc_u.end(), v.begin(), v.end());
+            }
+
+            std::vector<double> rsc_u;
+            rsc_u.reserve(cur_u.size());
+            for (const auto& g : cur_u) rsc_u.push_back(has_global_coding ? (g.score_nats - g.rna_evidence_nats) : g.score_nats);
+            std::sort(rsc_u.begin(), rsc_u.end(), std::greater<double>());
+            std::sort(dec_sc_u.begin(), dec_sc_u.end(), std::greater<double>());
+
+            const double scale_u = (decoy_bp > 0) ? std::max(1.0, double(total_acgt) / double(decoy_bp)) : 1.0;
+            diag.n_genes_raw = cur_u.size();
+            diag.n_genes_decoy = dec_sc_u.size();
+
+            double tau_u = 1e9;
+            if (!rsc_u.empty()) {
+                size_t d_ptr = 0;
+                for (size_t r = 0; r < rsc_u.size(); ++r) {
+                    double sc = rsc_u[r];
+                    if (sc < 2.5) break;
+                    while (d_ptr < dec_sc_u.size() && dec_sc_u[d_ptr] >= sc) ++d_ptr;
+                    double fdp = (scale_u * (1.0 + double(d_ptr))) / double(r + 1);
+                    if (fdp <= cfg.fdr_q) tau_u = sc;
+                }
+            }
+            diag.fdr_score_threshold = (tau_u > 1e8) ? -1.0 : tau_u;
+            out.genes.clear();
+            for (const auto& g : cur_u) {
+                if (has_global_coding) {
+                    if ((g.score_nats - g.rna_evidence_nats) >= tau_u && g.coding_nats >= 4.0)
+                        out.genes.push_back(g);
+                } else if (any_rna || any_prot) {
+                    const double min_ev_floor = std::log(std::max(1000.0, 2.0 * double(total_acgt))) + std::log(1.0 / std::max(1e-6, cfg.fwer_alpha));
+                    if (g.evidence_nats >= 6.0 && g.coding_nats >= 4.0 && g.score_nats >= std::max(tau_u, min_ev_floor))
+                        out.genes.push_back(g);
+                }
+            }
+            cur_genes = std::move(cur_u);
+            tau_decoy = tau_u;
         }
     }
     canon.unmap_genes(out.genes);

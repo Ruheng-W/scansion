@@ -15,8 +15,7 @@
   "supported_genetic_codes": [
     1,
     4,
-    11,
-    12
+    11
   ],
   "training_genetic_code_counts": {
     "1_or_11": 416,

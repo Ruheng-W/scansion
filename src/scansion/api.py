@@ -118,6 +118,25 @@ def _parse_gff3_predictions(gff3_path: Path) -> List[GenePrediction]:
     return out
 
 
+def _normalize_genetic_code(genetic_code: str | int) -> str:
+    """Validate and normalize `--gcode` (`auto`, 1, 4, 6, or 11); reject malformed values loudly."""
+    if isinstance(genetic_code, bool):
+        raise ValueError(f"Invalid genetic_code {genetic_code!r}; expected 'auto' or an integer code in (1, 4, 6, 11).")
+    if isinstance(genetic_code, int):
+        if genetic_code not in (1, 4, 6, 11):
+            raise ValueError(f"Unsupported genetic_code {genetic_code}; expected 'auto', 1, 4, 6, or 11.")
+        return str(genetic_code)
+    s = str(genetic_code).strip()
+    if s.lower() == "auto":
+        return "auto"
+    if not s.isdigit():
+        raise ValueError(f"Invalid genetic_code {genetic_code!r}; expected 'auto' or an integer code in (1, 4, 6, 11).")
+    v = int(s)
+    if v not in (1, 4, 6, 11):
+        raise ValueError(f"Unsupported genetic_code {v}; expected 'auto', 1, 4, 6, or 11.")
+    return str(v)
+
+
 def annotate(
     genome_fasta: str | Path,
     output_gff3: Optional[str | Path] = None,
@@ -140,6 +159,7 @@ def annotate(
       - + RNA-seq / isoform evidence (rna=<WEFT GTF/GFF3 or splice-junction TSV>)
       - + Protein-homology evidence (proteins=<PARALLAX BLAST6 TSV or spliced GFF3>)
     """
+    genetic_code = _normalize_genetic_code(genetic_code)
     core_bin = _locate_core_binary()
     genome_path = Path(genome_fasta)
     if not genome_path.is_file():

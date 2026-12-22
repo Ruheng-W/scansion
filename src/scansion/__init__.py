@@ -8,7 +8,7 @@ from .api import (
     predict_genes,
 )
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 __all__ = [
     "AnnotationDiagnostics",

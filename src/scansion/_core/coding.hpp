@@ -868,7 +868,8 @@ struct CodingModel {
         const std::vector<float>& tandem_logp,
         const std::array<std::vector<float>, 3>* prot_ll = nullptr,
         const std::vector<uint8_t>* dispersed_rep_mask = nullptr,
-        const GeneticCode& gcode = GeneticCode::from_table(1)
+        const GeneticCode& gcode = GeneticCode::from_table(1),
+        double base_body_scale = 1.0
     ) const {
         const size_t L = seq.size();
         FramePrefixSums out;
@@ -986,7 +987,7 @@ struct CodingModel {
                     // preventing pure tandem repeats (e.g. (AT)_n) from earning a +log(2)/codon mixture-weight margin.
                     double rep_pen = std::max(0.0, l_tandem_raw - l_markov_raw);
                     double cgi_pen = (!delta_nc.empty()) ? (double(delta_nc[p]) + double(delta_nc[p + 1]) + double(delta_nc[p + 2])) : 0.0;
-                    ll_cds = surv_term + (l_cds_sense - l_p0_sense) - rep_pen - cgi_pen;
+                    ll_cds = base_body_scale * (surv_term + (l_cds_sense - l_p0_sense) - rep_pen - cgi_pen);
                 } else {
                     // Stage 0 universal RNY + stop-survival prior before coding model is fitted
                     int b0 = (c >> 4) & 3, b2 = c & 3;
