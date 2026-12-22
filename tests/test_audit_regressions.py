@@ -10,9 +10,9 @@ import scansion
 
 def test_leading_and_all_n_contigs_no_crash():
     """Leading-N and all-N contigs must never underflow or crash."""
-    res1 = scansion.predict_genes({"all_n": "N" * 5000}, threads=4)
+    res1 = scansion.predict_genes({"all_n": "N" * 5000}, threads=4, model="ab-initio")
     assert len(res1.genes) == 0
-    res2 = scansion.predict_genes({"lead_n": "NNNNN" + ("ACGT" * 10000)}, threads=4)
+    res2 = scansion.predict_genes({"lead_n": "NNNNN" + ("ACGT" * 10000)}, threads=4, model="ab-initio")
     assert len(res2.genes) == 0
 
 
@@ -20,7 +20,7 @@ def test_spaced_fasta_header_and_duplicate_names(tmp_path: Path):
     """FASTA headers with space after '>' and duplicate contig names must parse cleanly."""
     fa = tmp_path / "spaced.fa"
     fa.write_text("> contig_a\n" + "ACGT" * 500 + "\n>contig_a\n" + "TGCA" * 500 + "\n")
-    res = scansion.annotate(fa, tmp_path / "out.gff3", threads=2)
+    res = scansion.annotate(fa, tmp_path / "out.gff3", threads=2, model="ab-initio")
     assert res.diagnostics.total_bp == 4000
 
 
@@ -38,13 +38,13 @@ def test_short_evidence_path_oob_coords_and_malformed_gtf(tmp_path: Path):
     # OOB protein evidence extending past contig end (previously SIGSEGV!)
     oob = tmp_path / "oob.gff3"
     oob.write_text("c1\tm\tCDS\t100\t99999999\t.\t+\t2\tParent=P1;Identity=0.9\n")
-    res_oob = scansion.annotate(fa, tmp_path / "o2.gff3", proteins=oob, threads=2)
+    res_oob = scansion.annotate(fa, tmp_path / "o2.gff3", proteins=oob, threads=2, model="ab-initio")
     assert res_oob is not None
 
     # Malformed non-numeric GTF line (previously uncaught stoul SIGABRT!)
     bad = tmp_path / "bad.gtf"
     bad.write_text('c1\tWEFT\texon\tNA\t200\t.\t+\t.\ttranscript_id "t1";\n')
-    res_bad = scansion.annotate(fa, tmp_path / "o3.gff3", rna=bad, threads=2)
+    res_bad = scansion.annotate(fa, tmp_path / "o3.gff3", rna=bad, threads=2, model="ab-initio")
     assert res_bad is not None
 
 
@@ -54,7 +54,7 @@ def test_blastx_and_tblastn_column_orientation(tmp_path: Path):
     fa.write_text(">my_contig\n" + ("ATG" + "GCTGAA" * 60 + "TAA" + "ATAT" * 50) * 5 + "\n")
     b6_blastx = tmp_path / "bx.tsv"
     b6_blastx.write_text("my_contig\tprot1\t90.0\t120\t0\t0\t1\t360\t1\t120\t1e-30\t200.0\n")
-    res = scansion.annotate(fa, tmp_path / "obx.gff3", proteins=b6_blastx, threads=2)
+    res = scansion.annotate(fa, tmp_path / "obx.gff3", proteins=b6_blastx, threads=2, model="ab-initio")
     assert res is not None
 
 
@@ -66,8 +66,8 @@ def test_two_contig_adding_tiny_scaffold_no_wipeout():
     for i in range(30):
         parts.append("AGGAGGAATTATA" + "ATG" + "".join(rng.choice(codons, size=220)) + "TAA" + "ATATAT" * 50)
     c1 = "".join(parts)
-    r1 = scansion.predict_genes({"c1": c1}, threads=4)
-    r2 = scansion.predict_genes({"c1": c1, "tiny": "ACGT" * 200}, threads=4)
+    r1 = scansion.predict_genes({"c1": c1}, threads=4, model="ab-initio")
+    r2 = scansion.predict_genes({"c1": c1, "tiny": "ACGT" * 200}, threads=4, model="ab-initio")
     assert len(r1.genes) >= 25
     assert len(r2.genes) >= 25
 
@@ -80,7 +80,7 @@ def test_null_dna_with_one_junction_no_hallucination(tmp_path: Path):
     fa.write_text(">n1\n" + seq + "\n")
     j1 = tmp_path / "j1.tsv"
     j1.write_text("n1\t5000\t5120\t+\t10\n")
-    res = scansion.annotate(fa, tmp_path / "out.gff3", rna=j1, threads=4)
+    res = scansion.annotate(fa, tmp_path / "out.gff3", rna=j1, threads=4, model="ab-initio")
     assert len(res.genes) == 0
 
 
@@ -96,7 +96,7 @@ def test_zero_internal_stops_and_zero_hybrid_u2u12_introns(tmp_path: Path):
         ex2 = "G" + "".join(rng.choice(codons, size=100)) + "TAA"
         parts.append(ex1 + intron + ex2 + "ATATAT" * 60)
     seq = "".join(parts)
-    res = scansion.predict_genes({"c1": seq}, threads=4)
+    res = scansion.predict_genes({"c1": seq}, threads=4, model="ab-initio")
     assert len(res.genes) >= 25
     for g in res.genes:
         cds = "".join(seq[s - 1 : e] for s, e in g.exons)
@@ -162,7 +162,7 @@ def test_prokaryote_with_stray_junction_stays_intronless(tmp_path: Path):
     fa.write_text(">bact\n" + "".join(parts) + "\n")
     j1 = tmp_path / "stray.tsv"
     j1.write_text("bact\t5000\t5120\t+\t10\n")
-    res = scansion.annotate(fa, tmp_path / "out.gff3", rna=j1, threads=4)
+    res = scansion.annotate(fa, tmp_path / "out.gff3", rna=j1, threads=4, model="ab-initio")
     assert res.diagnostics.splicing_enabled is False
     assert len(res.genes) >= 50
 
@@ -211,7 +211,7 @@ def test_scattered_iupac_bases_no_zero_gene_collapse():
     idx = rng.choice(len(seq), size=len(seq) // 100, replace=False)
     for i in idx:
         seq[i] = str(rng.choice(list("RYSWKMBDHV")))
-    res = scansion.predict_genes({"c1": "".join(seq)}, threads=4)
+    res = scansion.predict_genes({"c1": "".join(seq)}, threads=4, model="ab-initio")
     assert len(res.genes) >= 35
 
 
@@ -249,7 +249,7 @@ def test_last_tile_iir_backward_pass_exact_parity(tmp_path: Path):
     seq = 'ATATAT' * 40 + ''.join('AGGAGGAATTATAATG' + ''.join(rng.choice(codons, size=220)) + 'TAA' + 'ATATAT' * 40 for _ in range(35))
     fa = tmp_path / 'det.fa'; fa.write_text(f'>c1\n{seq}\n')
     g1 = tmp_path / 't1.gff3'; g8 = tmp_path / 't8.gff3'
-    scansion.annotate(fa, g1, threads=1); scansion.annotate(fa, g8, threads=8)
+    scansion.annotate(fa, g1, threads=1, model="ab-initio"); scansion.annotate(fa, g8, threads=8, model="ab-initio")
     assert g1.read_bytes() == g8.read_bytes()
 
 
@@ -266,7 +266,7 @@ def test_auto_genetic_code4_mycoplasma_style_and_gzip_fasta(tmp_path: Path):
     with gzip.open(fa_gz, "wt", encoding="utf-8") as f:
         f.write(f">c4_chr\n{seq}\n")
     faa_out = tmp_path / "code4.faa"
-    res = scansion.annotate(fa_gz, output_proteins=faa_out, threads=4)
+    res = scansion.annotate(fa_gz, output_proteins=faa_out, threads=4, model="ab-initio")
     assert res.diagnostics.genetic_code == 4
     assert len(res.genes) >= 35
     faa_txt = faa_out.read_text()
@@ -274,11 +274,11 @@ def test_auto_genetic_code4_mycoplasma_style_and_gzip_fasta(tmp_path: Path):
 
 
 def test_predict_genes_forwards_explicit_genetic_code():
-    """predict_genes(..., genetic_code=4) must forward genetic_code to annotate()."""
+    """predict_genes(..., genetic_code=4, model="ab-initio") must forward genetic_code to annotate(model="ab-initio")."""
     rng = np.random.default_rng(707)
     codons = ["GCT", "GCA", "GAA", "GAG", "CTG", "TTA", "AAA", "GGT", "ATC", "CCG", "CGT", "TTC", "GAC", "TGA"]
     seq = "ATATAT" * 40 + "".join("AGGAGGAATTATAATG" + "".join(rng.choice(codons, size=200)) + "TAA" + "ATATAT" * 40 for _ in range(35))
-    res = scansion.predict_genes({"c1": seq}, genetic_code=4, threads=4)
+    res = scansion.predict_genes({"c1": seq}, genetic_code=4, threads=4, model="ab-initio")
     assert res.diagnostics.genetic_code == 4
     assert len(res.genes) >= 30
 
@@ -414,7 +414,7 @@ def test_v130_fragmented_nanochromosomes_splicing_detected(tmp_path: Path):
             pad1 = "".join(rng.choice(bases, size=2000, p=p_bg))
             pad2 = "".join(rng.choice(bases, size=2000, p=p_bg))
             f.write(f">c{ci}\n{pad1}{ex1}{intr}{ex2}{pad2}\n")
-    res = scansion.annotate(fa, tmp_path / "out.gff3", threads=8)
+    res = scansion.annotate(fa, tmp_path / "out.gff3", threads=8, model="ab-initio")
     assert res.diagnostics.splicing_enabled is True
     assert len(res.genes) >= 1200
 

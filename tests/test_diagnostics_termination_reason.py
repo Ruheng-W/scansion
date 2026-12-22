@@ -83,7 +83,7 @@ def test_termination_reason_propagated_api_and_cli(
     fa = tmp_path / f"{case}.fa"
     builder(fa)
 
-    res = scansion.annotate(fa, threads=threads)
+    res = scansion.annotate(fa, threads=threads, model="ab-initio")
     if expect_nonzero:
         assert res.diagnostics.n_genes_final > 0
     else:
@@ -99,7 +99,7 @@ def test_termination_reason_propagated_api_and_cli(
             sys.executable,
             "-m",
             "scansion.cli",
-            "predict",
+            "predict", "--model", "ab-initio",
             str(fa),
             "-o",
             str(tmp_path / f"{case}_cli.gff3"),

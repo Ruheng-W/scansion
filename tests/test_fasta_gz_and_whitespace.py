@@ -76,7 +76,7 @@ def _gz_baseline(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, bytes, 
         plain_gff,
         output_gtf=plain_gtf,
         output_proteins=plain_faa,
-        threads=4,
+        threads=4, model="ab-initio"
     )
     assert len(plain_res.genes) >= 40
     assert {g.chrom for g in plain_res.genes} == {"chr_plus", "chr_minus"}
@@ -108,7 +108,7 @@ def test_annotate_handles_case_insensitive_gz_suffix(
         gz_gff,
         output_gtf=gz_gtf,
         output_proteins=gz_faa,
-        threads=4,
+        threads=4, model="ab-initio"
     )
     assert len(gz_res.genes) == n_plain
     assert gz_gff.read_bytes() == plain_gff_b
@@ -126,7 +126,7 @@ def test_cli_predict_uppercase_fa_gz(tmp_path: Path):
     plain_fa.write_text(raw_text, encoding="utf-8")
     plain_gff = tmp_path / "ref.gff3"
     plain_faa = tmp_path / "ref.faa"
-    plain_res = scansion.annotate(plain_fa, plain_gff, output_proteins=plain_faa, threads=4)
+    plain_res = scansion.annotate(plain_fa, plain_gff, output_proteins=plain_faa, threads=4, model="ab-initio")
     assert len(plain_res.genes) >= 20
 
     gz_fa = tmp_path / "ref.FA.GZ"
@@ -136,7 +136,7 @@ def test_cli_predict_uppercase_fa_gz(tmp_path: Path):
     cli_faa = tmp_path / "cli.faa"
     subprocess.run(
         [
-            sys.executable, "-m", "scansion.cli", "predict",
+            sys.executable, "-m", "scansion.cli", "predict", "--model", "ab-initio",
             str(gz_fa), "-o", str(cli_gff), "--faa", str(cli_faa), "-t", "4",
         ],
         check=True,
@@ -158,12 +158,12 @@ def test_leading_spaces_only_isolated_in_core(tmp_path: Path):
 
     clean_gff = tmp_path / "clean_shift.gff3"
     clean_faa = tmp_path / "clean_shift.faa"
-    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4)
+    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert len(clean_res.genes) >= 20
 
     padded_gff = tmp_path / "padded_shift.gff3"
     padded_faa = tmp_path / "padded_shift.faa"
-    padded_res = scansion.annotate(padded_fa, padded_gff, output_proteins=padded_faa, threads=4)
+    padded_res = scansion.annotate(padded_fa, padded_gff, output_proteins=padded_faa, threads=4, model="ab-initio")
     assert padded_res.diagnostics.total_bp == len(c1)
     assert len(padded_res.genes) == len(clean_res.genes)
     assert padded_gff.read_bytes() == clean_gff.read_bytes()
@@ -211,7 +211,7 @@ def test_fasta_sequence_whitespace_matches_clean_coordinates(tmp_path: Path):
     clean_gtf = tmp_path / "clean.gtf"
     clean_faa = tmp_path / "clean.faa"
     clean_res = scansion.annotate(
-        clean_fa, clean_gff, output_gtf=clean_gtf, output_proteins=clean_faa, threads=4
+        clean_fa, clean_gff, output_gtf=clean_gtf, output_proteins=clean_faa, threads=4, model="ab-initio"
     )
     assert len(clean_res.genes) >= 40
 
@@ -219,7 +219,7 @@ def test_fasta_sequence_whitespace_matches_clean_coordinates(tmp_path: Path):
     padded_gtf = tmp_path / "padded.gtf"
     padded_faa = tmp_path / "padded.faa"
     padded_res = scansion.annotate(
-        padded_fa, padded_gff, output_gtf=padded_gtf, output_proteins=padded_faa, threads=4
+        padded_fa, padded_gff, output_gtf=padded_gtf, output_proteins=padded_faa, threads=4, model="ab-initio"
     )
     assert len(padded_res.genes) == len(clean_res.genes)
     assert padded_gff.read_bytes() == clean_gff.read_bytes()
@@ -233,7 +233,7 @@ def test_fasta_sequence_whitespace_matches_clean_coordinates(tmp_path: Path):
         fh.write(padded_bytes)
     pgz_gff = tmp_path / "padded_gz.gff3"
     pgz_faa = tmp_path / "padded_gz.faa"
-    pgz_res = scansion.annotate(padded_gz, pgz_gff, output_proteins=pgz_faa, threads=4)
+    pgz_res = scansion.annotate(padded_gz, pgz_gff, output_proteins=pgz_faa, threads=4, model="ab-initio")
     assert pgz_gff.read_bytes() == clean_gff.read_bytes()
     assert pgz_faa.read_bytes() == clean_faa.read_bytes()
     _assert_clean_proteins(pgz_res, pgz_faa)
@@ -256,13 +256,13 @@ def test_whitespace_only_lines_with_empty_and_missing_headers(tmp_path: Path):
     clean.write_text(f">contig_1\n{c1}\n", encoding="utf-8")
     clean_gff = tmp_path / "clean_single.gff3"
     clean_faa = tmp_path / "clean_single.faa"
-    clean_res = scansion.annotate(clean, clean_gff, output_proteins=clean_faa, threads=4)
+    clean_res = scansion.annotate(clean, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert len(clean_res.genes) >= 20
 
     for fa in (empty_hdr, headerless):
         out_gff = tmp_path / f"{fa.stem}.gff3"
         out_faa = tmp_path / f"{fa.stem}.faa"
-        res = scansion.annotate(fa, out_gff, output_proteins=out_faa, threads=4)
+        res = scansion.annotate(fa, out_gff, output_proteins=out_faa, threads=4, model="ab-initio")
         assert {g.chrom for g in res.genes} == {"contig_1"}
         assert out_gff.read_bytes() == clean_gff.read_bytes()
         assert out_faa.read_bytes() == clean_faa.read_bytes()
@@ -282,8 +282,8 @@ def test_whitespace_only_line_preserves_empty_named_contig_and_clean_control(tmp
 
     gff = tmp_path / "empty_and_clean.gff3"
     clean_gff = tmp_path / "clean_ctrl.gff3"
-    res = scansion.annotate(fa, gff, threads=4)
-    clean_res = scansion.annotate(clean_fa, clean_gff, threads=4)
+    res = scansion.annotate(fa, gff, threads=4, model="ab-initio")
+    clean_res = scansion.annotate(clean_fa, clean_gff, threads=4, model="ab-initio")
     assert len(res.genes) >= 20
     assert {g.chrom for g in res.genes} == {"seq"}
     assert gff.read_bytes() == clean_gff.read_bytes()

@@ -81,7 +81,7 @@ def _two_contig_baseline(
         gff,
         output_gtf=gtf,
         output_proteins=faa,
-        threads=4,
+        threads=4, model="ab-initio"
     )
     assert len(res.genes) >= 40
     assert {g.chrom for g in res.genes} == {"chr_plus", "chr_minus"}
@@ -124,7 +124,7 @@ def test_lone_cr_inside_sequence_line_matches_clean(
     gff = tmp_path / "out.gff3"
     gtf = tmp_path / "out.gtf"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4, model="ab-initio")
     assert res.diagnostics.total_bp == len(c1) + len(c2)
     assert len(res.genes) == n_genes
     assert gff.read_bytes() == gff_b
@@ -158,7 +158,7 @@ def test_header_double_cr_lf_matches_clean(
     gff = tmp_path / "out.gff3"
     gtf = tmp_path / "out.gtf"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4, model="ab-initio")
     assert {g.chrom for g in res.genes} == {"chr_plus", "chr_minus"}
     assert len(res.genes) == n_genes
     assert gff.read_bytes() == gff_b
@@ -176,7 +176,7 @@ def test_empty_and_whitespace_headers_with_cr_resolve_to_contig_1(tmp_path: Path
     clean_fa.write_bytes(f">contig_1\n{c1}\n".encode("utf-8"))
     clean_gff = tmp_path / "clean.gff3"
     clean_faa = tmp_path / "clean.faa"
-    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4)
+    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert len(clean_res.genes) >= 20
 
     fa = tmp_path / "empty_cr.fa"
@@ -185,7 +185,7 @@ def test_empty_and_whitespace_headers_with_cr_resolve_to_contig_1(tmp_path: Path
 
     gff = tmp_path / "out.gff3"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4, model="ab-initio")
     assert {g.chrom for g in res.genes} == {"contig_1"}
     assert len(res.genes) == len(clean_res.genes)
     assert gff.read_bytes() == clean_gff.read_bytes()
@@ -210,7 +210,7 @@ def test_cr_only_fasta_classic_mac_endings(
     gff = tmp_path / "out.gff3"
     gtf = tmp_path / "out.gtf"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4, model="ab-initio")
     assert len(res.genes) == n_genes
     assert gff.read_bytes() == gff_b
     assert gtf.read_bytes() == gtf_b
@@ -227,7 +227,7 @@ def test_headerless_cr_split_before_second_contig(tmp_path: Path):
     clean_fa.write_bytes(f">contig_1\n{c1}\n>seq2\n{c2}\n".encode("utf-8"))
     clean_gff = tmp_path / "clean.gff3"
     clean_faa = tmp_path / "clean.faa"
-    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4)
+    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert {g.chrom for g in clean_res.genes} == {"contig_1", "seq2"}
 
     # Mirrors the "ACGT\r>seq2\rTGCA" shape with full coding contigs.
@@ -238,7 +238,7 @@ def test_headerless_cr_split_before_second_contig(tmp_path: Path):
 
     gff = tmp_path / "out.gff3"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4, model="ab-initio")
     assert res.diagnostics.total_bp == len(c1) + len(c2)
     assert {g.chrom for g in res.genes} == {"contig_1", "seq2"}
     assert gff.read_bytes() == clean_gff.read_bytes()
@@ -299,13 +299,13 @@ def test_mixed_line_endings_and_gzip_parity(
         clean_4_gff,
         output_gtf=clean_4_gtf,
         output_proteins=clean_4_faa,
-        threads=4,
+        threads=4, model="ab-initio"
     )
 
     gff = tmp_path / "out.gff3"
     gtf = tmp_path / "out.gtf"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4, model="ab-initio")
     assert res.diagnostics.total_bp == len(c1) + len(c2)
     assert len(res.genes) == n_genes == len(clean_4_res.genes)
     assert gff.read_bytes() == clean_4_gff.read_bytes()
@@ -340,7 +340,7 @@ def test_short_exact_cr_cases_total_bp_smoke(tmp_path: Path):
                 fa.write_bytes(raw)
             py_seqs = sio.read_fasta(fa)
             assert py_seqs == expected, (label, ext, py_seqs, expected)
-            res = scansion.annotate(fa, tmp_path / f"{label}.gff3", threads=4)
+            res = scansion.annotate(fa, tmp_path / f"{label}.gff3", threads=4, model="ab-initio")
             assert res.diagnostics.total_bp == sum(len(v) for v in expected.values()), (label, ext)
 
 
@@ -362,8 +362,8 @@ def test_duplicate_header_names_with_mixed_cr(tmp_path: Path):
     faa = tmp_path / "out.faa"
     clean_gff = tmp_path / "clean.gff3"
     clean_faa = tmp_path / "clean.faa"
-    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4)
-    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4)
+    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4, model="ab-initio")
+    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert {g.chrom for g in res.genes} == {"dup", "dup_dup2"}
     assert {g.strand for g in res.genes if g.chrom == "dup"} == {"+"}
     assert {g.strand for g in res.genes if g.chrom == "dup_dup2"} == {"-"}
@@ -380,14 +380,14 @@ def test_non_first_empty_header_and_vt_ff_not_linebreaks(tmp_path: Path):
     empty_fa = tmp_path / "second_empty.fa"
     empty_fa.write_bytes(f">a\r\n>\r\r\n{c1}\r".encode("utf-8"))
     assert list(sio.read_fasta(empty_fa).keys()) == ["a", "contig_2"]
-    empty_res = scansion.annotate(empty_fa, tmp_path / "second_empty.gff3", threads=4)
+    empty_res = scansion.annotate(empty_fa, tmp_path / "second_empty.gff3", threads=4, model="ab-initio")
     assert {g.chrom for g in empty_res.genes} == {"contig_2"}
 
     # Python TextIOWrapper(newline=None) does not split on \v or \f (unlike str.splitlines()).
     vtff_fa = tmp_path / "vt_ff_hdr.fa"
     vtff_fa.write_bytes(f">a\vb\fc\r{c1}\r".encode("utf-8"))
     assert list(sio.read_fasta(vtff_fa).keys()) == ["a\vb\fc"]
-    vtff_res = scansion.annotate(vtff_fa, tmp_path / "vt_ff_hdr.gff3", threads=4)
+    vtff_res = scansion.annotate(vtff_fa, tmp_path / "vt_ff_hdr.gff3", threads=4, model="ab-initio")
     assert {g.chrom for g in vtff_res.genes} == {"a\vb\fc"}
     assert vtff_res.diagnostics.total_bp == len(c1)
 
@@ -416,8 +416,8 @@ def test_universal_newline_buffer_boundaries(tmp_path: Path, boundary_offset: in
     faa = tmp_path / "out.faa"
     clean_gff = tmp_path / "clean.gff3"
     clean_faa = tmp_path / "clean.faa"
-    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4)
-    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4)
+    res = scansion.annotate(fa, gff, output_proteins=faa, threads=4, model="ab-initio")
+    clean_res = scansion.annotate(clean_fa, clean_gff, output_proteins=clean_faa, threads=4, model="ab-initio")
     assert res.diagnostics.total_bp == clean_res.diagnostics.total_bp
     assert {g.chrom for g in res.genes} == {"target"}
     assert gff.read_bytes() == clean_gff.read_bytes()
@@ -441,8 +441,8 @@ def test_long_unwrapped_line_spanning_two_read_buffers(tmp_path: Path):
     cr_faa = tmp_path / "cr.faa"
     lf_gff = tmp_path / "lf.gff3"
     lf_faa = tmp_path / "lf.faa"
-    cr_res = scansion.annotate(cr_fa, cr_gff, output_proteins=cr_faa, threads=4)
-    lf_res = scansion.annotate(lf_fa, lf_gff, output_proteins=lf_faa, threads=4)
+    cr_res = scansion.annotate(cr_fa, cr_gff, output_proteins=cr_faa, threads=4, model="ab-initio")
+    lf_res = scansion.annotate(lf_fa, lf_gff, output_proteins=lf_faa, threads=4, model="ab-initio")
     assert cr_res.diagnostics.total_bp == len(long_c)
     assert cr_gff.read_bytes() == lf_gff.read_bytes()
     assert cr_faa.read_bytes() == lf_faa.read_bytes()
@@ -467,7 +467,7 @@ def test_clean_lf_and_crlf_control(
     gff = tmp_path / "out.gff3"
     gtf = tmp_path / "out.gtf"
     faa = tmp_path / "out.faa"
-    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4)
+    res = scansion.annotate(fa, gff, output_gtf=gtf, output_proteins=faa, threads=4, model="ab-initio")
     assert len(res.genes) == n_genes
     assert gff.read_bytes() == gff_b
     assert gtf.read_bytes() == gtf_b

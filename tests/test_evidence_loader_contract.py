@@ -57,12 +57,12 @@ def test_rna_evidence_uppercase_ext_and_crlf_decoupled(tmp_path: Path):
     out_tsv_lf = tmp_path / "tsv_lf.gff3"
     out_tsv_crlf = tmp_path / "tsv_crlf.gff3"
 
-    scansion.annotate(fa, out_ab, threads=4)
-    scansion.annotate(fa, out_lc_lf, rna=gtf_lc_lf, threads=4)
-    scansion.annotate(fa, out_uc_lf, rna=gtf_uc_lf, threads=4)
-    scansion.annotate(fa, out_lc_crlf, rna=gtf_lc_crlf, threads=4)
-    scansion.annotate(fa, out_tsv_lf, rna=tsv_lf, threads=4)
-    scansion.annotate(fa, out_tsv_crlf, rna=tsv_crlf, threads=4)
+    scansion.annotate(fa, out_ab, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_lc_lf, rna=gtf_lc_lf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_uc_lf, rna=gtf_uc_lf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_lc_crlf, rna=gtf_lc_crlf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_tsv_lf, rna=tsv_lf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_tsv_crlf, rna=tsv_crlf, threads=4, model="ab-initio")
 
     assert out_lc_lf.read_bytes() != out_ab.read_bytes()
     assert out_uc_lf.read_bytes() == out_lc_lf.read_bytes()
@@ -92,10 +92,10 @@ def test_protein_evidence_uppercase_ext_and_crlf_decoupled(tmp_path: Path):
     out_uc_lf = tmp_path / "p_uc_lf.gff3"
     out_lc_crlf = tmp_path / "p_lc_crlf.gff3"
 
-    scansion.annotate(fa, out_ab, threads=4)
-    scansion.annotate(fa, out_lc_lf, proteins=p_lc_lf, threads=4)
-    scansion.annotate(fa, out_uc_lf, proteins=p_uc_lf, threads=4)
-    scansion.annotate(fa, out_lc_crlf, proteins=p_lc_crlf, threads=4)
+    scansion.annotate(fa, out_ab, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_lc_lf, proteins=p_lc_lf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_uc_lf, proteins=p_uc_lf, threads=4, model="ab-initio")
+    scansion.annotate(fa, out_lc_crlf, proteins=p_lc_crlf, threads=4, model="ab-initio")
 
     assert out_lc_lf.read_bytes() != out_ab.read_bytes()
     assert out_uc_lf.read_bytes() == out_lc_lf.read_bytes()

@@ -1,4 +1,16 @@
 #pragma once
+#ifdef _WIN32
+#include <cstdio>
+#include <mutex>
+#else
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+static_assert(sizeof(off_t) >= 8, "SCANSION requires 64-bit off_t for streaming universal bundles");
+#endif
 #include "dna.hpp"
 #include "physics.hpp"
 #include "iir_field.hpp"
@@ -38,6 +50,8 @@ struct EngineConfig {
     uint64_t seed = 0; // 0 = default deterministic internal decoy shuffle seeds
     bool allow_partial = true;
     int gcode_table = 0;         // 0 = auto-detect (1/4/6), else explicit table (1, 4, 6, 11)
+    std::string universal_plan_dir;   // Internal: dump canonical metadata, base sites, and Stage-3 decoy slices
+    std::string universal_apply_dir;  // Internal: apply neural site + frame-body potentials symmetrically to contigs & decoys
 };
 
 struct EngineDiagnostics {
@@ -1073,9 +1087,285 @@ inline std::vector<PredictedGene> deduplicate_seam_overlaps(std::vector<Predicte
 //   - Auto genetic code detection (--gcode auto|1|4|6|11)
 //   - Stratified EM on >80 Mb genomes + single streaming full-genome decode pass!
 // ============================================================================
+
+struct UniversalBundle {
+    bool active = false;
+    double w_donor = 0.0;
+    double w_acceptor = 0.0;
+    double w_start = 0.0;
+    double l_cds = 0.0;
+    double quant_scale = 8.0;
+    bool floor_off = false;
+    struct Rec { uint32_t p; float s; };
+    struct SiteIdx { uint64_t off; uint32_t ne; };
+    struct BodyIdx { uint64_t off; uint32_t L; };
+
+    struct PReadFile {
+#ifdef _WIN32
+        std::FILE* fp = nullptr;
+        mutable std::mutex mu;
+#else
+        int fd = -1;
+#endif
+        PReadFile() = default;
+        PReadFile(const PReadFile&) = delete;
+        PReadFile& operator=(const PReadFile&) = delete;
+        PReadFile(PReadFile&& o) noexcept {
+#ifdef _WIN32
+            fp = o.fp; o.fp = nullptr;
+#else
+            fd = o.fd; o.fd = -1;
+#endif
+        }
+        ~PReadFile() { close(); }
+        void close() noexcept {
+#ifdef _WIN32
+            if (fp) { std::fclose(fp); fp = nullptr; }
+#else
+            if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+        }
+        bool open(const std::string& path) noexcept {
+            close();
+#ifdef _WIN32
+            fp = std::fopen(path.c_str(), "rb");
+            return fp != nullptr;
+#else
+            fd = ::open(path.c_str(), O_RDONLY);
+            return fd >= 0;
+#endif
+        }
+        bool is_open() const noexcept {
+#ifdef _WIN32
+            return fp != nullptr;
+#else
+            return fd >= 0;
+#endif
+        }
+        bool read_at(void* dst, size_t n, uint64_t off) const noexcept {
+            if (n == 0) return true;
+#ifdef _WIN32
+            if (!fp) return false;
+            std::lock_guard<std::mutex> lk(mu);
+            if (_fseeki64(fp, static_cast<__int64>(off), SEEK_SET) != 0) return false;
+            return std::fread(dst, 1, n, fp) == n;
+#else
+            if (fd < 0) return false;
+            uint8_t* p = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < n) {
+                ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                done += size_t(r);
+            }
+            return true;
+#endif
+        }
+    };
+
+    PReadFile sites_file;
+    PReadFile body_file;
+    std::unordered_map<std::string, SiteIdx> site_idx;
+    std::unordered_map<std::string, BodyIdx> body_idx;
+
+    UniversalBundle() = default;
+    UniversalBundle(const UniversalBundle&) = delete;
+    UniversalBundle& operator=(const UniversalBundle&) = delete;
+    UniversalBundle(UniversalBundle&& o) noexcept = default;
+
+    static UniversalBundle load(const std::string& dir) {
+        UniversalBundle ub;
+        if (dir.empty()) return ub;
+        {
+            std::FILE* pf = std::fopen((dir + "/params.txt").c_str(), "r");
+            if (!pf) throw std::runtime_error("UniversalBundle: missing params.txt in " + dir);
+            char line[256];
+            while (std::fgets(line, sizeof(line), pf)) {
+                char key[64]; double val = 0.0;
+                if (std::sscanf(line, "%63[^=]=%lf", key, &val) == 2) {
+                    std::string k(key);
+                    if (k == "w_donor") ub.w_donor = val;
+                    else if (k == "w_acceptor") ub.w_acceptor = val;
+                    else if (k == "w_splice") { ub.w_donor = val; ub.w_acceptor = val; }
+                    else if (k == "w_start") ub.w_start = val;
+                    else if (k == "l_cds") ub.l_cds = val;
+                    else if (k == "quant_scale") ub.quant_scale = std::max(1.0, val);
+                    else if (k == "floor_off") ub.floor_off = (val != 0.0);
+                }
+            }
+            std::fclose(pf);
+        }
+        if (ub.w_donor > 0.0 || ub.w_acceptor > 0.0 || ub.w_start > 0.0) {
+            const std::string sp = dir + "/net_sites.bin";
+            if (!ub.sites_file.open(sp)) {
+                throw std::runtime_error("UniversalBundle: failed to open " + sp);
+            }
+            uint32_t nb = 0; uint64_t off = 0;
+            if (!ub.sites_file.read_at(&nb, 4, off)) {
+                throw std::runtime_error("UniversalBundle: truncated header in " + sp);
+            }
+            off += 4;
+            for (uint32_t i = 0; i < nb; ++i) {
+                uint32_t kl = 0;
+                if (!ub.sites_file.read_at(&kl, 4, off)) throw std::runtime_error("UniversalBundle: truncated key len in " + sp);
+                off += 4;
+                std::string k(kl, '\0');
+                if (!ub.sites_file.read_at(k.data(), kl, off)) throw std::runtime_error("UniversalBundle: truncated key in " + sp);
+                off += kl;
+                uint32_t ne = 0;
+                if (!ub.sites_file.read_at(&ne, 4, off)) throw std::runtime_error("UniversalBundle: truncated count in " + sp);
+                off += 4;
+                ub.site_idx.emplace(std::move(k), SiteIdx{off, ne});
+                if (ne > 0) {
+                    Rec probe{0, 0.0f};
+                    if (!ub.sites_file.read_at(&probe, sizeof(Rec), off + uint64_t(ne - 1) * sizeof(Rec))) {
+                        throw std::runtime_error("UniversalBundle: truncated site payload in " + sp);
+                    }
+                }
+                off += uint64_t(ne) * sizeof(Rec);
+            }
+        }
+        if (ub.l_cds != 0.0) {
+            const std::string bp = dir + "/net_fbody.bin";
+            if (!ub.body_file.open(bp)) {
+                throw std::runtime_error("UniversalBundle: failed to open " + bp);
+            }
+            uint32_t nb = 0; uint64_t off = 0;
+            if (!ub.body_file.read_at(&nb, 4, off)) {
+                throw std::runtime_error("UniversalBundle: truncated header in " + bp);
+            }
+            off += 4;
+            for (uint32_t i = 0; i < nb; ++i) {
+                uint32_t kl = 0;
+                if (!ub.body_file.read_at(&kl, 4, off)) throw std::runtime_error("UniversalBundle: truncated key len in " + bp);
+                off += 4;
+                std::string k(kl, '\0');
+                if (!ub.body_file.read_at(k.data(), kl, off)) throw std::runtime_error("UniversalBundle: truncated key in " + bp);
+                off += kl;
+                uint32_t L = 0;
+                if (!ub.body_file.read_at(&L, 4, off)) throw std::runtime_error("UniversalBundle: truncated length in " + bp);
+                off += 4;
+                ub.body_idx.emplace(std::move(k), BodyIdx{off, L});
+                if (L > 0) {
+                    int8_t tail = 0;
+                    if (!ub.body_file.read_at(&tail, 1, off + 3ULL * uint64_t(L) - 1ULL)) {
+                        throw std::runtime_error("UniversalBundle: truncated body payload in " + bp);
+                    }
+                }
+                off += 3ULL * uint64_t(L);
+            }
+        }
+        ub.active = true;
+        return ub;
+    }
+
+    std::vector<Rec> load_site_window(const std::string& k, uint32_t lo, uint32_t hi) const {
+        if (!sites_file.is_open()) throw std::runtime_error("UniversalBundle: net_sites.bin not open for " + k);
+        auto it = site_idx.find(k);
+        if (it == site_idx.end()) {
+            throw std::runtime_error("UniversalBundle: missing expected site track " + k);
+        }
+        std::vector<Rec> out;
+        const uint64_t base_off = it->second.off;
+        const uint32_t ne = it->second.ne;
+        if (ne == 0) return out;
+        auto bsearch_ge = [&](uint32_t target) -> uint32_t {
+            uint32_t l = 0, r = ne;
+            while (l < r) {
+                uint32_t mid = l + (r - l) / 2;
+                Rec tmp{0, 0.0f};
+                if (!sites_file.read_at(&tmp, sizeof(Rec), base_off + uint64_t(mid) * sizeof(Rec))) {
+                    throw std::runtime_error("UniversalBundle: short read during site bsearch for " + k);
+                }
+                if (tmp.p < target) l = mid + 1;
+                else r = mid;
+            }
+            return l;
+        };
+        uint32_t i0 = bsearch_ge(lo);
+        uint32_t i1 = bsearch_ge(hi);
+        if (i1 > i0) {
+            out.resize(i1 - i0);
+            if (!sites_file.read_at(out.data(), size_t(i1 - i0) * sizeof(Rec), base_off + uint64_t(i0) * sizeof(Rec))) {
+                throw std::runtime_error("UniversalBundle: short read in load_site_window for " + k);
+            }
+        }
+        return out;
+    }
+
+    void apply_to_events(const std::string& id_prefix, char st_ch, size_t win_lo, size_t win_hi, size_t full_len, std::vector<SparseEvent>& events) const {
+        if (!active || full_len < 200 || (w_donor == 0.0 && w_acceptor == 0.0 && w_start == 0.0)) return;
+        const uint32_t u_lo = uint32_t(win_lo), u_hi = uint32_t(win_hi);
+        std::vector<Rec> sv_d = (w_donor > 0.0) ? load_site_window(id_prefix + "|D" + st_ch, u_lo, u_hi) : std::vector<Rec>{};
+        std::vector<Rec> sv_a = (w_acceptor > 0.0) ? load_site_window(id_prefix + "|A" + st_ch, u_lo, u_hi) : std::vector<Rec>{};
+        std::vector<Rec> sv_s = (w_start  > 0.0) ? load_site_window(id_prefix + "|S" + st_ch, u_lo, u_hi) : std::vector<Rec>{};
+        auto find_sc = [&](const std::vector<Rec>& sv, uint32_t gp, float& out_sc) -> bool {
+            if (sv.empty()) return false;
+            auto it = std::lower_bound(sv.begin(), sv.end(), gp, [](const Rec& r, uint32_t p) { return r.p < p; });
+            if (it == sv.end() || it->p != gp) return false;
+            out_sc = it->s;
+            return true;
+        };
+        for (auto& ev : events) {
+            uint32_t gp = u_lo + ev.pos;
+            float nv = 0.0f;
+            if (ev.kind == EV_DONOR && find_sc(sv_d, gp, nv)) {
+                ev.bnd_score = float((1.0 - w_donor) * double(ev.bnd_score) + w_donor * double(nv));
+            } else if (ev.kind == EV_ACCEPTOR && find_sc(sv_a, gp, nv)) {
+                ev.bnd_score = float((1.0 - w_acceptor) * double(ev.bnd_score) + w_acceptor * double(nv));
+            } else if (ev.kind == EV_START && find_sc(sv_s, gp, nv)) {
+                ev.bnd_score = float((1.0 - w_start) * double(ev.bnd_score) + w_start * double(nv));
+            }
+        }
+    }
+
+    void apply_to_body(const std::string& id_prefix, char st_ch, size_t win_lo, size_t Wlen, size_t full_len,
+                       CodingModel::FramePrefixSums& pref) const {
+        if (!active || full_len < 200 || l_cds == 0.0) return;
+        const std::string bkey = id_prefix + "|" + st_ch;
+        if (!body_file.is_open()) throw std::runtime_error("UniversalBundle: net_fbody.bin not open for " + bkey);
+        auto it = body_idx.find(bkey);
+        if (it == body_idx.end()) {
+            throw std::runtime_error("UniversalBundle: missing expected body track " + bkey);
+        }
+        const uint64_t base_off = it->second.off;
+        const size_t L = it->second.L;
+        if (L != full_len) {
+            throw std::runtime_error("UniversalBundle: body track length mismatch for " + bkey);
+        }
+        if (win_lo >= L) return;
+        const size_t rlen = std::min(Wlen, L - win_lo);
+        const double sc_c = l_cds / quant_scale;
+        if (rlen >= 3) {
+            std::vector<int8_t> f0(rlen), f1(rlen), f2(rlen);
+            if (!body_file.read_at(f0.data(), rlen, base_off + uint64_t(win_lo)) ||
+                !body_file.read_at(f1.data(), rlen, base_off + uint64_t(L) + uint64_t(win_lo)) ||
+                !body_file.read_at(f2.data(), rlen, base_off + 2ULL * uint64_t(L) + uint64_t(win_lo))) {
+                throw std::runtime_error("UniversalBundle: short read in apply_to_body for " + bkey);
+            }
+            for (int f = 0; f < 3; ++f) {
+                const size_t nc = (Wlen >= size_t(f) + 3) ? (Wlen - size_t(f)) / 3 : 0;
+                double acc = 0.0;
+                for (size_t k = 0; k < nc && (k + 1) < pref.pref[f].size(); ++k) {
+                    const size_t lp = size_t(f) + 3 * k;
+                    if (lp + 2 < rlen) {
+                        acc += sc_c * (double(f0[lp]) + double(f1[lp + 1]) + double(f2[lp + 2]));
+                    }
+                    pref.pref[f][k + 1] += acc;
+                }
+            }
+        }
+    }
+};
+
 inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const EngineConfig& cfg) {
     auto t0 = std::chrono::steady_clock::now();
     AnnotateOutput out;
+    const UniversalBundle ub = UniversalBundle::load(cfg.universal_apply_dir);
 
     // Exact Strand-Orientation & Contig-Order Canonicalization (v1.4.5):
     //   1. Bring each contig to canonical orientation min_lex(seq, revcomp(seq)), swapping ev_plus <-> ev_minus
@@ -1604,7 +1894,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         const IntronModel& im_use,
         bool allow_ov,
         bool use_iir,
-        bool use_mea = false
+        bool use_mea = false,
+        bool apply_univ = false
     ) -> std::pair<std::vector<PredictedGene>, double> {
         std::vector<std::vector<PredictedGene>> per_task(tasks.size());
         std::vector<double> per_sc(tasks.size(), 0.0);
@@ -1615,8 +1906,10 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             kn_ptr = &kn_shared;
         }
 
+        std::string task_err;
         #pragma omp parallel for schedule(dynamic, 1)
         for (size_t ti = 0; ti < tasks.size(); ++ti) {
+            try {
             const auto& tk = tasks[ti];
             const size_t full_L = contigs[tk.ci].seq.size();
             const size_t W = tk.win_hi - tk.win_lo;
@@ -1651,12 +1944,19 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
 
             auto pref = cm.build_prefix_sums(wseq, wgc, bg, wtan, pll_ptr, &wdm, gcode);
             auto events = extract_sparse_events(wseq, bs, wev, im_use.enabled, bs.allow_alt_starts, use_iir, gcode);
+            if (apply_univ && ub.active) {
+                const std::string cid = "C" + std::to_string(tk.ci);
+                const char st_ch = tk.is_minus ? '-' : '+';
+                ub.apply_to_events(cid, st_ch, tk.win_lo, tk.win_hi, full_L, events);
+                ub.apply_to_body(cid, st_ch, tk.win_lo, wseq.size(), full_L, pref);
+            }
             bool p5 = cfg.allow_partial && (tk.win_lo == 0);
             bool p3 = cfg.allow_partial && (tk.win_hi == full_L);
             auto dres = (kn_ptr != nullptr)
                 ? decode_strand_fb_mea(
                     contigs[tk.ci].name, '+', wseq, pref, im_use, wev, events, p5, p3, gcode,
-                    wgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_ptr
+                    wgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_ptr, nullptr, nullptr,
+                    (apply_univ && ub.active && ub.floor_off)
                 )
                 : decode_strand_exact(
                     contigs[tk.ci].name, '+', wseq, pref, bs, im_use, wev, events, allow_ov, p5, p3, gcode,
@@ -1686,7 +1986,12 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 }
                 per_task[ti].push_back(std::move(g));
             }
+            } catch (const std::exception& ex) {
+                #pragma omp critical
+                { if (task_err.empty()) task_err = ex.what(); }
+            }
         }
+        if (!task_err.empty()) throw std::runtime_error(task_err);
         std::vector<PredictedGene> all_g;
         double tot_s = 0.0;
         for (size_t ti = 0; ti < tasks.size(); ++ti) {
@@ -2286,8 +2591,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
     }
 
     // If EM ran on a stratified subsample (>150 Mb), run ONE final full-genome streaming decode pass now!
-    if (stratified_em || (splicing_on && !ran_final_mea && bnd.donor_cal.fitted && bnd.acc_cal.fitted)) {
-        auto [full_genes, _fsc] = decode_tasks(all_tasks, cod_model, bnd, im, operon_ov, true, splicing_on);
+    if (ub.active || stratified_em || (splicing_on && !ran_final_mea && bnd.donor_cal.fitted && bnd.acc_cal.fitted)) {
+        auto [full_genes, _fsc] = decode_tasks(all_tasks, cod_model, bnd, im, operon_ov, true, splicing_on, ub.active);
         cur_genes = resolve_antisense_shadows(deduplicate_seam_overlaps(std::move(full_genes)));
         (void)_fsc;
     }
@@ -2326,24 +2631,56 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             kn_dec.init(im);
             kn_dec_ptr = &kn_dec;
         }
+        if (!cfg.universal_plan_dir.empty()) {
+            const std::string dfp = cfg.universal_plan_dir + "/decoy_slices.fa";
+            std::FILE* df = std::fopen(dfp.c_str(), "wb");
+            if (!df) throw std::runtime_error("Universal plan: failed to open " + dfp);
+            static const char B2C[5] = {'A', 'C', 'G', 'T', 'N'};
+            for (size_t di = 0; di < dslices.size(); ++di) {
+                const auto& ds = dslices[di];
+                std::vector<uint8_t> sl(contigs[ds.ci].seq.begin() + ds.off, contigs[ds.ci].seq.begin() + ds.off + ds.len);
+                auto shuf = euler_dinuc_shuffle(sl, (20261215ULL ^ cfg.seed) + ds.ci * 1337ULL + ds.off, 2000);
+                if (std::fprintf(df, ">D%zu\n", di) < 0) { std::fclose(df); throw std::runtime_error("Universal plan: write failed for " + dfp); }
+                std::string s_out(shuf.size(), 'N');
+                for (size_t q = 0; q < shuf.size(); ++q) s_out[q] = B2C[shuf[q] < 4 ? shuf[q] : 4];
+                if (std::fwrite(s_out.data(), 1, s_out.size(), df) != s_out.size() || std::fputc('\n', df) == EOF) {
+                    std::fclose(df); throw std::runtime_error("Universal plan: write failed for " + dfp);
+                }
+            }
+            if (std::fclose(df) != 0) throw std::runtime_error("Universal plan: close failed for " + dfp);
+        }
+        std::string dec_err;
         #pragma omp parallel for schedule(dynamic, 1)
         for (size_t ti = 0; ti < dslices.size() * 2; ++ti) {
-            const auto& ds = dslices[ti / 2];
-            bool is_m = (ti % 2 == 1);
-            std::vector<uint8_t> sl(contigs[ds.ci].seq.begin() + ds.off, contigs[ds.ci].seq.begin() + ds.off + ds.len);
-            auto shuf = euler_dinuc_shuffle(sl, (20261215ULL ^ cfg.seed) + ds.ci * 1337ULL + ds.off, 2000);
-            auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
-            auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
-            const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
-            auto dtand = compute_tandem_logp(dseq, &dgc.gc_bin, &dbpm);
-            StrandEvidence empty_ev;
-            auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode);
-            auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
-            auto dres = (kn_dec_ptr != nullptr)
-                ? decode_strand_fb_mea("decoy", is_m ? '-' : '+', dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_dec_ptr)
-                : decode_strand_exact("decoy", is_m ? '-' : '+', dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
-            for (const auto& g : dres.genes) per_dec[ti].push_back(g.score_nats);
+            try {
+                const size_t di = ti / 2;
+                const auto& ds = dslices[di];
+                bool is_m = (ti % 2 == 1);
+                std::vector<uint8_t> sl(contigs[ds.ci].seq.begin() + ds.off, contigs[ds.ci].seq.begin() + ds.off + ds.len);
+                auto shuf = euler_dinuc_shuffle(sl, (20261215ULL ^ cfg.seed) + ds.ci * 1337ULL + ds.off, 2000);
+                auto dseq = is_m ? revcomp_seq(shuf) : std::move(shuf);
+                auto dgc = compute_local_gc_bins_from_edges(dseq, gc_plus[0].bin_edges, n_gc_bins);
+                const auto dbpm = std::vector<float>(n_gc_bins, float(0.5 * (diag.mean_gc * diag.mean_gc + (1.0 - diag.mean_gc) * (1.0 - diag.mean_gc))));
+                auto dtand = compute_tandem_logp(dseq, &dgc.gc_bin, &dbpm);
+                StrandEvidence empty_ev;
+                auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode);
+                auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
+                if (ub.active) {
+                    const std::string did = "D" + std::to_string(di);
+                    const char st_ch = is_m ? '-' : '+';
+                    ub.apply_to_events(did, st_ch, 0, dseq.size(), dseq.size(), devents);
+                    ub.apply_to_body(did, st_ch, 0, dseq.size(), dseq.size(), dpref);
+                }
+                auto dres = (kn_dec_ptr != nullptr)
+                    ? decode_strand_fb_mea("decoy", is_m ? '-' : '+', dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_dec_ptr, nullptr, nullptr, (ub.active && ub.floor_off))
+                    : decode_strand_exact("decoy", is_m ? '-' : '+', dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
+                for (const auto& g : dres.genes) per_dec[ti].push_back(g.score_nats);
+            } catch (const std::exception& ex) {
+                #pragma omp critical
+                { if (dec_err.empty()) dec_err = ex.what(); }
+            }
         }
+        if (!dec_err.empty()) throw std::runtime_error(dec_err);
         for (const auto& v : per_dec) decoy_scores.insert(decoy_scores.end(), v.begin(), v.end());
     }
 
@@ -2386,6 +2723,120 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
         }
     }
 
+    if (!cfg.universal_plan_dir.empty()) {
+        auto must_write = [](std::FILE* f, const void* buf, size_t sz, size_t n, const std::string& p) {
+            if (n > 0 && std::fwrite(buf, sz, n, f) != n) {
+                std::fclose(f);
+                throw std::runtime_error("Universal plan: write failed for " + p);
+            }
+        };
+        {
+            const std::string mp = cfg.universal_plan_dir + "/canon_meta.json";
+            std::FILE* mf = std::fopen(mp.c_str(), "wb");
+            if (!mf) throw std::runtime_error("Universal plan: failed to open " + mp);
+            if (std::fprintf(mf, "{\n  \"gcode\": %d,\n  \"splicing_on\": %s,\n  \"rbs_on\": %s,\n  \"has_global_coding\": %s,\n  \"n_genes_final\": %zu,\n  \"contigs\": [\n",
+                             gcode.table_id, splicing_on ? "true" : "false", bnd.use_rbs ? "true" : "false",
+                             has_global_coding ? "true" : "false", out.genes.size()) < 0) {
+                std::fclose(mf); throw std::runtime_error("Universal plan: write failed for " + mp);
+            }
+            for (size_t ci = 0; ci < NC; ++ci) {
+                if (std::fprintf(mf, "    {\"ci\": %zu, \"orig_idx\": %zu, \"len\": %zu, \"flipped\": %s}%s\n",
+                                 ci, canon.orig_idx[ci], contigs[ci].seq.size(),
+                                 canon.flipped[ci] ? "true" : "false", (ci + 1 < NC) ? "," : "") < 0) {
+                    std::fclose(mf); throw std::runtime_error("Universal plan: write failed for " + mp);
+                }
+            }
+            if (std::fprintf(mf, "  ]\n}\n") < 0 || std::fclose(mf) != 0) {
+                throw std::runtime_error("Universal plan: close failed for " + mp);
+            }
+        }
+        {
+            const std::string gp = cfg.universal_plan_dir + "/canon_base_genes.tsv";
+            std::FILE* gf = std::fopen(gp.c_str(), "wb");
+            if (!gf) throw std::runtime_error("Universal plan: failed to open " + gp);
+            std::unordered_map<std::string, size_t> c2i;
+            for (size_t ci = 0; ci < NC; ++ci) c2i[contigs[ci].name] = ci;
+            for (const auto& g : out.genes) {
+                auto it = c2i.find(g.chrom);
+                if (it == c2i.end()) continue;
+                if (std::fprintf(gf, "%zu\t%c\t", it->second, g.strand) < 0) { std::fclose(gf); throw std::runtime_error("Universal plan: write failed for " + gp); }
+                for (size_t ei = 0; ei < g.exons.size(); ++ei) {
+                    if (std::fprintf(gf, "%u-%u%s", g.exons[ei].first, g.exons[ei].second, (ei + 1 < g.exons.size()) ? "," : "") < 0) {
+                        std::fclose(gf); throw std::runtime_error("Universal plan: write failed for " + gp);
+                    }
+                }
+                if (std::fputc('\n', gf) == EOF) { std::fclose(gf); throw std::runtime_error("Universal plan: write failed for " + gp); }
+            }
+            if (std::fclose(gf) != 0) throw std::runtime_error("Universal plan: close failed for " + gp);
+        }
+        if (has_global_coding && !out.genes.empty()) {
+            struct Rec { uint32_t p; float s; };
+            const std::string sp = cfg.universal_plan_dir + "/base_sites.bin";
+            std::FILE* sf = std::fopen(sp.c_str(), "wb");
+            if (!sf) throw std::runtime_error("Universal plan: failed to open " + sp);
+            uint32_t nb = 0;
+            must_write(sf, &nb, 4, 1, sp);
+            constexpr size_t BCHUNK = 4194304; // 16 * 262,144 exact IIR tile multiple!
+            constexpr size_t BOV = 65536;
+            for (size_t ci = 0; ci < NC; ++ci) {
+                const size_t L = contigs[ci].seq.size();
+                if (L < 200) continue;
+                const std::string pfx = "C" + std::to_string(ci);
+                for (int si = 0; si < 2; ++si) {
+                    const bool is_m = (si == 1);
+                    const char st_ch = is_m ? '-' : '+';
+                    const auto& full_ev = is_m ? contigs[ci].ev_minus : contigs[ci].ev_plus;
+                    std::vector<uint8_t> rc_buf;
+                    const std::vector<uint8_t>& full_seq = is_m ? (rc_buf = revcomp_seq(contigs[ci].seq)) : contigs[ci].seq;
+                    const size_t nt = (L + BCHUNK - 1) / BCHUNK;
+                    std::vector<std::vector<Rec>> td(nt), ta(nt), ts(nt);
+                    #pragma omp parallel for schedule(dynamic, 1)
+                    for (size_t ti = 0; ti < nt; ++ti) {
+                        const size_t klo = ti * BCHUNK;
+                        const size_t khi = std::min(L, klo + BCHUNK);
+                        const size_t wlo = (klo > BOV) ? (klo - BOV) : 0;
+                        const size_t whi = std::min(L, khi + BOV);
+                        std::vector<uint8_t> wseq(full_seq.begin() + wlo, full_seq.begin() + whi);
+                        StrandEvidence wev;
+                        for (const auto& j : full_ev.rna_juncs) {
+                            if (j.donor >= wlo && j.acceptor + 2 <= whi)
+                                wev.rna_juncs.push_back({uint32_t(j.donor - wlo), uint32_t(j.acceptor - wlo), j.count, j.log_bf});
+                        }
+                        for (const auto& p_ev : full_ev.prot_introns) {
+                            if (p_ev.donor >= wlo && p_ev.acceptor + 2 <= whi)
+                                wev.prot_introns.push_back({uint32_t(p_ev.donor - wlo), uint32_t(p_ev.acceptor - wlo), p_ev.phase, p_ev.log_bf});
+                        }
+                        wev.index_introns(wseq.size());
+                        auto evs = extract_sparse_events(wseq, bnd, wev, im.enabled, bnd.allow_alt_starts, true, gcode);
+                        for (const auto& e : evs) {
+                            const size_t gp = wlo + e.pos;
+                            if (gp < klo || gp >= khi) continue;
+                            if (e.kind == EV_DONOR) td[ti].push_back({uint32_t(gp), e.bnd_score});
+                            else if (e.kind == EV_ACCEPTOR) ta[ti].push_back({uint32_t(gp), e.bnd_score});
+                            else if (e.kind == EV_START) ts[ti].push_back({uint32_t(gp), e.bnd_score});
+                        }
+                    }
+                    auto flush_cat = [&](char kc, std::vector<std::vector<Rec>>& parts) {
+                        size_t tot = 0; for (const auto& v : parts) tot += v.size();
+                        if (tot == 0) return;
+                        std::string k = pfx + "|" + kc + st_ch;
+                        uint32_t kl = uint32_t(k.size()), ne = uint32_t(tot);
+                        must_write(sf, &kl, 4, 1, sp); must_write(sf, k.data(), 1, kl, sp);
+                        must_write(sf, &ne, 4, 1, sp);
+                        for (auto& v : parts) {
+                            if (!v.empty()) must_write(sf, v.data(), sizeof(Rec), v.size(), sp);
+                            std::vector<Rec>().swap(v);
+                        }
+                        ++nb;
+                    };
+                    flush_cat('D', td); flush_cat('A', ta); flush_cat('S', ts);
+                }
+            }
+            if (std::fseek(sf, 0, SEEK_SET) != 0) { std::fclose(sf); throw std::runtime_error("Universal plan: seek failed for " + sp); }
+            must_write(sf, &nb, 4, 1, sp);
+            if (std::fclose(sf) != 0) throw std::runtime_error("Universal plan: close failed for " + sp);
+        }
+    }
     canon.unmap_genes(out.genes);
     canon.restore_contigs();
     std::sort(out.genes.begin(), out.genes.end(), [](const PredictedGene& a, const PredictedGene& b) {

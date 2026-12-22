@@ -1,0 +1,27 @@
+{
+  "model_id": "universal_v1_int8",
+  "filename": "universal_v1_int8.onnx",
+  "sha256": "bd20d49a0878e287a38372097592e6cb8ce64292020bd235f5a020c0a2833f9a",
+  "size_bytes": 1540493,
+  "tile_len": 65536,
+  "core_len": 40960,
+  "margin_len": 12288,
+  "quant_scale": 8.0,
+  "site_log_shifts": [
+    -3.742914,
+    -3.184402,
+    -3.497198
+  ],
+  "supported_genetic_codes": [
+    1,
+    4,
+    11,
+    12
+  ],
+  "training_genetic_code_counts": {
+    "1_or_11": 416,
+    "4": 5,
+    "12": 5,
+    "6": 0
+  }
+}

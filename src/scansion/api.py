@@ -63,6 +63,7 @@ class AnnotationResult:
     genes: List[GenePrediction] = field(default_factory=list)
     diagnostics: AnnotationDiagnostics = field(default_factory=AnnotationDiagnostics)
     gff3_path: Optional[Path] = None
+    universal_diagnostics: Optional[Dict[str, object]] = None
 
 
 def _locate_core_binary() -> Path:
@@ -129,6 +130,8 @@ def annotate(
     threads: int = 0,
     allow_partial: bool = True,
     genetic_code: str | int = "auto",
+    model: str = "universal",
+    _scorer_override=None,
 ) -> AnnotationResult:
     """Annotate eukaryotic or prokaryotic genes from raw genomic FASTA (zero retraining).
 
@@ -171,9 +174,16 @@ def annotate(
         if not allow_partial:
             cmd.append("--no-partial")
 
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"scansion-core exited with {proc.returncode}:\n{proc.stderr}")
+        univ_info: Dict[str, object] = {}
+        if model == "ab-initio":
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"scansion-core exited with {proc.returncode}:\n{proc.stderr}")
+        elif model == "universal":
+            from .universal import run_universal_pipeline
+            univ_info = run_universal_pipeline(core_bin, in_fa, gff_out, diag_path, cmd, threads, genetic_code=genetic_code, _scorer_override=_scorer_override)
+        else:
+            raise ValueError(f"Unknown model {model!r}; expected 'ab-initio' or 'universal'.")
 
         genes = _parse_gff3_predictions(gff_out)
         diag_dict = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.is_file() else {}
@@ -188,6 +198,7 @@ def annotate(
             genes=genes,
             diagnostics=diag,
             gff3_path=Path(output_gff3) if output_gff3 is not None else None,
+            universal_diagnostics=(univ_info if univ_info else None),
         )
 
 
@@ -198,6 +209,7 @@ def predict_genes(
     threads: int = 0,
     allow_partial: bool = True,
     genetic_code: str | int = "auto",
+    model: str = "universal",
 ) -> AnnotationResult:
     """In-memory convenience wrapper accepting `{contig_name: dna_string}`."""
     with tempfile.TemporaryDirectory(prefix="scansion_mem_") as td:
@@ -207,4 +219,4 @@ def predict_genes(
                 fh.write(f">{name}\n")
                 for i in range(0, len(seq), 80):
                     fh.write(seq[i : i + 80] + "\n")
-        return annotate(fa, fdr=fdr, threads=threads, allow_partial=allow_partial, genetic_code=genetic_code)
+        return annotate(fa, fdr=fdr, threads=threads, allow_partial=allow_partial, genetic_code=genetic_code, model=model)

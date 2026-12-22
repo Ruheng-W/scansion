@@ -101,10 +101,10 @@ def test_exact_strand_and_contig_order_symmetry_spliced(tmp_path: Path):
     _write_fa(list(reversed(recs)), fa_rev)
     _write_fa([(recs[1][0], _rc(recs[1][1])), recs[2], (recs[0][0], _rc(recs[0][1]))], fa_mix)
 
-    r_fwd = scansion.annotate(str(fa_fwd), threads=4)
-    r_rc  = scansion.annotate(str(fa_rc),  threads=4)
-    r_rev = scansion.annotate(str(fa_rev), threads=4)
-    r_mix = scansion.annotate(str(fa_mix), threads=4)
+    r_fwd = scansion.annotate(str(fa_fwd), threads=4, model="ab-initio")
+    r_rc  = scansion.annotate(str(fa_rc),  threads=4, model="ab-initio")
+    r_rev = scansion.annotate(str(fa_rev), threads=4, model="ab-initio")
+    r_mix = scansion.annotate(str(fa_mix), threads=4, model="ab-initio")
 
     assert len(r_fwd.genes) >= 30
     sf = _gene_set(r_fwd, lens, is_rc=False)
@@ -136,9 +136,9 @@ def test_v145_fixes_v144_heterogeneous_gc_rc_asymmetry(tmp_path: Path):
     _write_fa([(c, _rc(s)) for c, s in recs], fa_rc)
     _write_fa(list(reversed(recs)), fa_rev)
 
-    r_fwd = scansion.annotate(str(fa_fwd), threads=4)
-    r_rc  = scansion.annotate(str(fa_rc),  threads=4)
-    r_rev = scansion.annotate(str(fa_rev), threads=4)
+    r_fwd = scansion.annotate(str(fa_fwd), threads=4, model="ab-initio")
+    r_rc  = scansion.annotate(str(fa_rc),  threads=4, model="ab-initio")
+    r_rev = scansion.annotate(str(fa_rev), threads=4, model="ab-initio")
     sf = _gene_set(r_fwd, lens, is_rc=False)
     sr = _gene_set(r_rc,  lens, is_rc=True)
     so = _gene_set(r_rev, lens, is_rc=False)
@@ -177,9 +177,9 @@ def test_exact_strand_symmetry_with_rna_evidence(tmp_path: Path):
     tsv_fwd.write_text("".join(juncs_f))
     tsv_rc.write_text("".join(juncs_r))
 
-    r_ab  = scansion.annotate(str(fa_fwd), threads=4)
-    r_fwd = scansion.annotate(str(fa_fwd), rna=str(tsv_fwd), threads=4)
-    r_rc  = scansion.annotate(str(fa_rc),  rna=str(tsv_rc),  threads=4)
+    r_ab  = scansion.annotate(str(fa_fwd), threads=4, model="ab-initio")
+    r_fwd = scansion.annotate(str(fa_fwd), rna=str(tsv_fwd), threads=4, model="ab-initio")
+    r_rc  = scansion.annotate(str(fa_rc),  rna=str(tsv_rc),  threads=4, model="ab-initio")
     sab = _gene_set(r_ab,  lens, is_rc=False)
     sf  = _gene_set(r_fwd, lens, is_rc=False)
     sr  = _gene_set(r_rc,  lens, is_rc=True)
@@ -214,9 +214,9 @@ def test_exact_strand_symmetry_with_protein_evidence(tmp_path: Path):
     tsv_fwd.write_text("".join(hf))
     tsv_rc.write_text("".join(hr))
 
-    r_ab  = scansion.annotate(str(fa_fwd), threads=4)
-    r_fwd = scansion.annotate(str(fa_fwd), proteins=str(tsv_fwd), threads=4)
-    r_rc  = scansion.annotate(str(fa_rc),  proteins=str(tsv_rc),  threads=4)
+    r_ab  = scansion.annotate(str(fa_fwd), threads=4, model="ab-initio")
+    r_fwd = scansion.annotate(str(fa_fwd), proteins=str(tsv_fwd), threads=4, model="ab-initio")
+    r_rc  = scansion.annotate(str(fa_rc),  proteins=str(tsv_rc),  threads=4, model="ab-initio")
     sab = _gene_set(r_ab,  lens, is_rc=False)
     sf  = _gene_set(r_fwd, lens, is_rc=False)
     sr  = _gene_set(r_rc,  lens, is_rc=True)

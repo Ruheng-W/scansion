@@ -26,10 +26,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--faa", type=Path, default=None, help="Optional translated protein FASTA (.faa).")
     p.add_argument("--rna", type=Path, default=None, help="Optional RNA-seq GTF/GFF3 (e.g. WEFT) or junction TSV.")
     p.add_argument("--proteins", type=Path, default=None, help="Optional protein hits (PARALLAX BLAST6 TSV or spliced GFF3).")
-    p.add_argument("--fdr", type=float, default=0.05, help="Shuffled-decoy target-decoy score cutoff level (default: 0.05).")
+    p.add_argument("--fdr", type=float, default=0.05, help="Shuffled-decoy cutoff in ab-initio mode (default: 0.05); in default universal mode selects base pseudo-labels while the fixed 2.5-nat floor is typically operative when decoys are rejected.")
     p.add_argument("-t", "--threads", type=int, default=0, help="OpenMP threads (default: all available cores).")
     p.add_argument("--gcode", default="auto", help="Genetic code table: auto (default), 1, 4, 6, or 11.")
     p.add_argument("--no-partial", action="store_true", help="Disable open partial-ORF calls at contig boundaries.")
+    p.add_argument("--model", choices=("universal", "ab-initio"), default="universal",
+                   help="Prediction model: universal (default, bundled 1.54 MB INT8 ONNX) or ab-initio (temporary training-free fallback for genetic code 6 or fast zero-neural runs).")
     p.add_argument("--diag-json", type=Path, default=None, help="Optional path to write diagnostic summary JSON.")
     return parser
 
@@ -38,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "predict":
-        res = annotate(
+        try:
+            res = annotate(
             args.genome,
             args.output,
             rna=args.rna,
@@ -49,10 +52,17 @@ def main(argv: list[str] | None = None) -> int:
             threads=args.threads,
             allow_partial=not args.no_partial,
             genetic_code=args.gcode,
-        )
+            model=args.model,
+            )
+        except ValueError as exc:
+            print(f"[SCANSION] Error: {exc}", file=sys.stderr)
+            return 2
         d = res.diagnostics
         if args.diag_json is not None:
-            args.diag_json.write_text(json.dumps(d.__dict__, indent=2), encoding="utf-8")
+            out_d = dict(d.__dict__)
+            if res.universal_diagnostics:
+                out_d.update(res.universal_diagnostics)
+            args.diag_json.write_text(json.dumps(out_d, indent=2), encoding="utf-8")
         print(
             f"[SCANSION] {d.n_genes_final} genes predicted on {d.total_bp:,} bp "
             f"(GC={100.0*d.mean_gc:.1f}%, splicing={'ON' if d.splicing_enabled else 'OFF'}, "

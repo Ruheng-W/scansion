@@ -493,6 +493,8 @@ int main(int argc, char** argv) {
             else if (a == "--rna" && i + 1 < argc) rna_path = argv[++i];
             else if (a == "--proteins" && i + 1 < argc) prot_path = argv[++i];
             else if (a == "--diag" && i + 1 < argc) diag_path = argv[++i];
+            else if (a == "--universal-plan" && i + 1 < argc) cfg.universal_plan_dir = argv[++i];
+            else if (a == "--universal-apply" && i + 1 < argc) cfg.universal_apply_dir = argv[++i];
             else if (a == "--fdr" && i + 1 < argc) cfg.fdr_q = std::stod(argv[++i]);
             else if (a == "-t" && i + 1 < argc) cfg.threads = std::stoi(argv[++i]);
             else if (a == "--seed" && i + 1 < argc) cfg.seed = std::stoull(argv[++i]);

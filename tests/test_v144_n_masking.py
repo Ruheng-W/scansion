@@ -54,9 +54,9 @@ def test_uppercase_lowercase_softmask_invariance(tmp_path: Path):
         ">ctg1\n" + "".join(ch.lower() if (i % 7 < 3) else ch.upper() for i, ch in enumerate(seq)) + "\n"
     )
 
-    r_up = scansion.annotate(str(fa_up), threads=2)
-    r_lo = scansion.annotate(str(fa_lo), threads=2)
-    r_mx = scansion.annotate(str(fa_mx), threads=2)
+    r_up = scansion.annotate(str(fa_up), threads=2, model="ab-initio")
+    r_lo = scansion.annotate(str(fa_lo), threads=2, model="ab-initio")
+    r_mx = scansion.annotate(str(fa_mx), threads=2, model="ab-initio")
 
     assert len(r_up.genes) >= 20
     sig = lambda res: sorted((g.chrom, g.strand, tuple(g.exons)) for g in res.genes)
@@ -68,7 +68,7 @@ def test_all_n_contig_and_n_ends(tmp_path: Path):
     """Standalone all-N contig exits cleanly with 0 genes; all-N contig + N ends do not corrupt real contigs."""
     fa_alln = tmp_path / "all_n.fa"
     fa_alln.write_text(">all_n\n" + ("N" * 40000) + "\n")
-    r_alln = scansion.annotate(str(fa_alln), threads=2)
+    r_alln = scansion.annotate(str(fa_alln), threads=2, model="ab-initio")
     assert len(r_alln.genes) == 0
     assert r_alln.diagnostics.termination_reason == "short_input"
 
@@ -79,8 +79,8 @@ def test_all_n_contig_and_n_ends(tmp_path: Path):
     fa_base.write_text(f">real\n{seq}\n")
     fa_n.write_text(f">all_n_contig\n{'N' * 20000}\n>real\n{'N' * pad}{seq}{'N' * pad}\n")
 
-    r_base = scansion.annotate(str(fa_base), threads=2)
-    r_n = scansion.annotate(str(fa_n), threads=2)
+    r_base = scansion.annotate(str(fa_base), threads=2, model="ab-initio")
+    r_n = scansion.annotate(str(fa_n), threads=2, model="ab-initio")
 
     assert all(g.chrom != "all_n_contig" for g in r_n.genes), "Called genes on all-N contig"
     base_set = {(g.strand, tuple(g.exons)) for g in r_base.genes}
@@ -95,7 +95,7 @@ def test_n_gap_titration_splicing_preserved(tmp_path: Path):
     seq = _make_spliced_genome(seed=20261223, n_genes=65)
     fa_base = tmp_path / "spliced_base.fa"
     fa_base.write_text(f">chr1\n{seq}\n")
-    r_base = scansion.annotate(str(fa_base), threads=2)
+    r_base = scansion.annotate(str(fa_base), threads=2, model="ab-initio")
     assert r_base.diagnostics.splicing_enabled is True
     base_chains = {(g.strand, tuple(g.exons)) for g in r_base.genes}
     assert len(base_chains) >= 30
@@ -112,7 +112,7 @@ def test_n_gap_titration_splicing_preserved(tmp_path: Path):
             mask[st : st + glen] = 1
         fa_g = tmp_path / f"spliced_n_{pct}.fa"
         fa_g.write_text(">chr1\n" + arr.tobytes().decode("ascii") + "\n")
-        r_g = scansion.annotate(str(fa_g), threads=2)
+        r_g = scansion.annotate(str(fa_g), threads=2, model="ab-initio")
         assert r_g.diagnostics.splicing_enabled is True, f"splicing_enabled flipped False at {pct}% N gaps"
 
         def outside(chains):
@@ -156,7 +156,7 @@ def test_large_hardmasked_over_50pct_n_preserves_splicing(tmp_path: Path):
             parts.append(ex1 + in1 + ex2 + in2 + ex3 + inter)
     fa = tmp_path / "large_70pct_n_spliced.fa"
     fa.write_text(">chr_hardmasked\n" + "".join(parts) + "\n")
-    res = scansion.annotate(str(fa), threads=4)
+    res = scansion.annotate(str(fa), threads=4, model="ab-initio")
     assert res.diagnostics.splicing_enabled is True, "v1.4.4 must keep splicing ON above 50% N per 500 kb slice"
     multi_exon = sum(1 for g in res.genes if len(g.exons) >= 2)
     assert multi_exon >= 500, f"Expected >=500 multi-exon genes, got {multi_exon}"
@@ -185,7 +185,7 @@ def test_mid_intron_n_runs_preserve_splicing(tmp_path: Path):
         parts.append(ex1 + in1 + ex2 + in2 + ex3 + inter)
     fa = tmp_path / "mid_intron_8n.fa"
     fa.write_text(">chr1\n" + "".join(parts) + "\n")
-    res = scansion.annotate(str(fa), threads=2)
+    res = scansion.annotate(str(fa), threads=2, model="ab-initio")
     assert res.diagnostics.splicing_enabled is True, "Mid-intron N runs outside WAM windows must not disable splicing"
     multi_exon = sum(1 for g in res.genes if len(g.exons) >= 2)
     assert multi_exon >= 45, f"Expected >=45 multi-exon genes, got {multi_exon}"
@@ -199,5 +199,5 @@ def test_gc_bins_no_inflation_on_sparse_n_windows(tmp_path: Path):
     parts = ["".join(rng.choice(bases, size=48)) + ("N" * 1952) for _ in range(500)]
     fa = tmp_path / "sparse_uniform_gc.fa"
     fa.write_text(">sparse\n" + "".join(parts) + "\n")
-    res = scansion.annotate(str(fa), threads=2)
+    res = scansion.annotate(str(fa), threads=2, model="ab-initio")
     assert res.diagnostics.gc_bins == 1, f"Sparse N windows inflated gc_bins to {res.diagnostics.gc_bins}"

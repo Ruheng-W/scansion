@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scansion"
-version = "1.4.5"
+version = "1.5.0"
 description = "Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs."
 readme = "README.md"
 license = "MIT"
@@ -23,9 +23,11 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=1.24",
+  "onnxruntime>=1.16",
 ]
 
 [project.optional-dependencies]
+universal = ["onnxruntime>=1.16"]
 cuda = ["torch>=2.1"]
 dev = ["pytest>=8.0", "build>=1.2", "twine>=5.0"]
 
@@ -39,7 +41,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-scansion = ["_core/*.hpp", "_core/*.cpp", "bin/scansion-core*"]
+scansion = ["_core/*.hpp", "_core/*.cpp", "bin/scansion-core*", "models/*.onnx", "models/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

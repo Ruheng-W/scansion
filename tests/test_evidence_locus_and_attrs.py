@@ -49,11 +49,11 @@ def test_rna_gtf_shared_tid_across_contigs_and_attr_boundaries(tmp_path: Path):
             ):
                 dst.extend((f"{c}\tWEFT\texon\t{gs}\t{d1}\t.\t+\t.\t{attr}", f"{c}\tWEFT\texon\t{a2}\t{ge}\t.\t+\t.\t{attr}"))
     p_u, p_s, p_d = _write_rows(tmp_path / "u.gtf", unique), _write_rows(tmp_path / "s.gtf", shared), _write_rows(tmp_path / "d.gtf", decoy)
-    gu = _genes(scansion.annotate(fa_fwd, rna=p_u, threads=4))
-    assert gu != _genes(scansion.annotate(fa_fwd, threads=4))
-    assert _genes(scansion.annotate(fa_fwd, rna=p_s, threads=4)) == gu
-    assert _genes(scansion.annotate(fa_rev, rna=p_s, threads=4)) == gu
-    assert _genes(scansion.annotate(fa_fwd, rna=p_d, threads=4)) == gu
+    gu = _genes(scansion.annotate(fa_fwd, rna=p_u, threads=4, model="ab-initio"))
+    assert gu != _genes(scansion.annotate(fa_fwd, threads=4, model="ab-initio"))
+    assert _genes(scansion.annotate(fa_fwd, rna=p_s, threads=4, model="ab-initio")) == gu
+    assert _genes(scansion.annotate(fa_rev, rna=p_s, threads=4, model="ab-initio")) == gu
+    assert _genes(scansion.annotate(fa_fwd, rna=p_d, threads=4, model="ab-initio")) == gu
 
 
 def test_protein_gff3_shared_parent_across_contigs_and_attr_boundaries(tmp_path: Path):
@@ -68,8 +68,8 @@ def test_protein_gff3_shared_parent_across_contigs_and_attr_boundaries(tmp_path:
             ):
                 dst.extend((f"{c}\tPROT\tCDS\t{gs}\t{d1}\t.\t+\t0\t{attr}", f"{c}\tPROT\tCDS\t{a2}\t{ge}\t.\t+\t0\t{attr}"))
     p_u, p_s, p_d = _write_rows(tmp_path / "u.gff3", unique), _write_rows(tmp_path / "s.gff3", shared), _write_rows(tmp_path / "d.gff3", decoy)
-    gu = _genes(scansion.annotate(fa_fwd, proteins=p_u, threads=4))
-    assert gu != _genes(scansion.annotate(fa_fwd, threads=4))
-    assert _genes(scansion.annotate(fa_fwd, proteins=p_s, threads=4)) == gu
-    assert _genes(scansion.annotate(fa_rev, proteins=p_s, threads=4)) == gu
-    assert _genes(scansion.annotate(fa_fwd, proteins=p_d, threads=4)) == gu
+    gu = _genes(scansion.annotate(fa_fwd, proteins=p_u, threads=4, model="ab-initio"))
+    assert gu != _genes(scansion.annotate(fa_fwd, threads=4, model="ab-initio"))
+    assert _genes(scansion.annotate(fa_fwd, proteins=p_s, threads=4, model="ab-initio")) == gu
+    assert _genes(scansion.annotate(fa_rev, proteins=p_s, threads=4, model="ab-initio")) == gu
+    assert _genes(scansion.annotate(fa_fwd, proteins=p_d, threads=4, model="ab-initio")) == gu

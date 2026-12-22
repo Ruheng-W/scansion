@@ -210,14 +210,15 @@ inline DecodeResult decode_strand_fb_mea(
     const std::vector<double>* neg_log_p0_ag = nullptr,
     const SOEIntronKernel* pre_kn = nullptr,
     double* out_logz_fwd = nullptr,
-    double* out_logz_bwd = nullptr
+    double* out_logz_bwd = nullptr,
+    bool floor_off = false
 ) {
     // Computational sparsification thresholds (zero effect on evidence-supported sites):
     //   SITE_BND_FLOOR = -3.0 nats (~5% Kraft-calibrated LLR vs background)
     //   POST_KEEP      = 0.015 minimum marginal posterior to enter the sparse MEA DAG
     //   MEA_THRESH     = 0.50 exact canonical gamma = 1 F1-balanced payoff (P(f) - 0.5)
     //   long_ex_cut    = exact length where exon_def_log_prior hits its flat -3.2 floor
-    constexpr float SITE_BND_FLOOR = -3.0f;
+    const float SITE_BND_FLOOR = floor_off ? -1e9f : -3.0f;
     constexpr double POST_KEEP = 0.015;
     constexpr double MEA_THRESH = 0.50;
     const uint32_t long_ex_cut = im.exon_def_flat_len();

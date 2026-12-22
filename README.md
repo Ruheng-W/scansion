@@ -6,12 +6,12 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.4.5) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`). A single C++20/OpenMP core self-calibrates on the input genome with no species presets, no pretrained clade HMMs, and no manual retraining. Optional RNA-seq evidence and cross-species protein alignments enter the same unified model.
+SCANSION (v1.5.0) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`) using one bundled 1.54 MB universal INT8 ONNX model paired with a self-calibrating C++20/OpenMP decoder (`pip install scansion`, zero clade presets or manual retraining). Pass `--model ab-initio` as a temporary training-free fallback for genetic code 6 ciliates or fast zero-neural runs until GPU acceleration and code-6 training arrive in v1.6.0. Optional RNA-seq and cross-species protein alignments enter the same unified model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
 
-## Known issues (1.4.5)
+## Known issues (1.5.0)
 
 *(Items 3–5 below carry forward audited 1.4.3 open-benchmark measurements not targeted by v1.4.4.)*
 
@@ -23,9 +23,45 @@ SCANSION (v1.4.5) annotates protein-coding genes directly from raw genomic FASTA
   - Appending 5, 50, or 160 Mb Markov-1 dinucleotide-matched random contigs to *F. graminearum* yields 57, 329, and 428 false genes in 1.4.3 (and a 7.3% drop in real-contig calls at 160 Mb). On an independent 3-seed draw (`[0, 101, 202]`), 1.4.4 is also slightly worse because genome-wide statistics shift when unread `N` bases are excluded: 5 Mb 48/53/50 to 50/53/50, 50 Mb 288/326/285 to 297/337/286, and 160 Mb 447/447/447 to 471/471/471 (+5.4%).
   - Standalone degraded coding-period arrays trigger EM self-training false positives: `CGGCAG_div30` = 709 (85.9% bp) and `CGGCAG_div50` = 1,284 (83.6% bp) vs. Helixer 0–3 and AUGUSTUS 232–528; `CAG_div50` = 1,228 (80.9% bp) and `GAA_div50` = 601 (79.5% bp) (no incumbent run; on `CAG_div30`/`GAA_div30`, AUGUSTUS calls 496/158 and Helixer 0/0). All four drop to 0 when spiked into *F. graminearum*.
   - Reversed (non-complemented) 5 Mb *F. graminearum* DNA yields 3,045 single-exon calls vs. AUGUSTUS 400 and Helixer 1. Standalone `degraded_real_L1_div15` sits on a Stage-0 knife-edge (original seed 91; 3 fresh seeds 0/0/0; spiked into *F. graminearum* 1).
-- **Collapse on a large fragmented high-TE plant assembly:** On fragmented maize `zmays_chr10_152mb_n50_50kb` (152.4 Mb, 3,071 contigs, N50 52.3 kb), exon F1 drops from 38.40% (intact chr10) to 4.82% (1.95% gene F1; 867 predicted genes vs. 5,598 intact), trailing Helixer 0.3.8 (39.31% exon, 22.30% gene in 407.5 s) by −34.49 pp and unmasked AUGUSTUS 3.5.0 (15.07% exon) by −10.25 pp.
+- **Collapse on a large fragmented high-TE plant assembly:** On fragmented maize `zmays_chr10_152mb_n50_50kb` (152.4 Mb, 3,071 contigs, N50 52.3 kb), v1.5.0 returns 0 genes (0.00% exon / 0.00% gene F1, `em_oof_below_kraft`) in both `ab-initio` and `universal` modes because fixed-tile EM sampling starves short scaffolds (Helixer 0.3.8 scores 39.31% exon / 22.30% gene; unmasked AUGUSTUS 3.5.0 scores 15.07% exon).
 - **Splicing enabled on an intronless genome:** On intronless kinetoplastid *Leishmania major* Friedlin (`lmajor_full`, 32.9 Mb, 0 reference introns), 1.4.3 erroneously enables splicing (`splicing_enabled=True`), scoring 67.75% exon F1 / 70.06% gene F1.
-- **Reverse-complement and contig-order invariance (whole-assembly exact in 1.4.5; residual edit sensitivity):** Whole-assembly reverse-complementation and contig reordering now yield 1.0000 exact-gene agreement (0 differing genes) across all six tested whole genomes (*E. coli*, *S. cerevisiae*, *F. graminearum*, *Z. mays* chr10, *U. maydis*, and *L. major*) as well as active `--rna` and `--proteins` runs via fixed internal contig canonicalization. Because residual inner-step asymmetry remains (uncanonicalized Layer-1 RC agreement: 0.9973 *E. coli*, 0.9762 *S. cerevisiae* vs 0.9935 in 1.4.4, 0.9422 *F. graminearum*, 0.7504 *Z. mays* chr10 vs 0.2903), a single terminal base edit that flips a contig's chosen orientation can still move calls (11 genes on *E. coli*, 94 on *S. cerevisiae*; ~5%–6% borderline calls on *F. graminearum* even without flipping). 3-run repeat determinism remains exact (0.0 pp, bit-identical GFF3).
+- **Reverse-complement and contig-order invariance (whole-assembly exact in 1.4.5; residual edit sensitivity):** Whole-assembly reverse-complementation and contig reordering now yield 1.0000 exact-gene agreement (0 differing genes) across all six tested whole genomes (*E. coli*, *S. cerevisiae*, *F. graminearum*, *Z. mays* chr10, *U. maydis*, and *L. major*) as well as active `--rna` and `--proteins` runs via fixed internal contig canonicalization. Because residual inner-step asymmetry remains (uncanonicalized Layer-1 RC agreement: 0.9973 *E. coli*, 0.9762 *S. cerevisiae* vs 0.9935 in 1.4.4, 0.9422 *F. graminearum*, 0.7504 *Z. mays* chr10 vs 0.2903), terminal-base edits that flip a contig's chosen orientation can still move calls (11 genes on *E. coli*, 94 on *S. cerevisiae*; ~5%–6% borderline calls on *F. graminearum* even without flipping). 3-run repeat determinism remains exact (0.0 pp, bit-identical GFF3).
+
+### What's New in v1.5.0
+
+- **Universal model is now the default (`pip install scansion`):** Ships a SHA-256-verified 1.54 MB INT8 ONNX model trained on 426 RefSeq genomes (16 validation genomes across 13 families held out disjoint, 0 benchmark-genus overlap) with `onnxruntime>=1.16` as a core dependency. Pass `--model ab-initio` for the temporary training-free fallback (sequence-only runs remain byte-identical to v1.4.5).
+- **Self-calibrated out-of-fold fusion:** Fits 2-fold out-of-fold BIC-gated weights separately for donors, acceptors, same-ORF starts, and frame-specific CDS bodies (`CDS_f0/1/2` vs `IG + Intron`). Constant, white-noise, smooth AR(1), sign-flipped, and frame-rotated body tracks abstain cleanly to exact `ab-initio` output; `1 / tau_ar1` streams over both strands of EM gene intervals.
+- **Blind unseen-genus sealed evaluation (`gen_2`, 16 genomes, 0 overlap):** Across 16 unseen-genus eukaryotes (4 vertebrate, 4 invertebrate, 4 land plant, 4 fungi; 526.9 Mb, 64,326 loci, 0 code-6 refusals, 0 internal stops across 66,420 genes), v1.5.0 sweeps v1.4.5 16/0/0 on all 5 accuracy metrics and beats H100 Helixer 0.3.8 on 4 of 5 metrics on 8 CPU threads (Intron +4.78 pp, 95% CI +0.57 to +9.77).
+- **Per-clade sealed breakdown and nulls:** Beats Helixer on 4/5 vertebrate, 5/5 invertebrate (+10.1 exon / +11.4 gene), and 5/5 fungal metrics (+5.2 exon / +6.2 gene); land plants jump +18.3 to +27.2 pp over v1.4.5 yet trail Helixer (−7.5 exon / −18.1 gene). Sealed shuffle/RC/repeat/standalone nulls call 0 FPs; embedded spikes drop 34 to 1 (10 Mb) and 144 to 2 (160 Mb; turnover 5.2%–25.2%).
+- **Open benchmarks and nulls:** On the 9 open genomes, mean exon / gene F1 rises 59.46 / 28.40 to **76.15 / 49.43**, all 5 validation genomes gain +4.7 to +30.6 pp, and *S. cerevisiae* hits 86.39 / 87.93. Open nulls drop 58.2% auto (7,118 to 2,974, counting 2 refused code-6 nulls) and 47.8% (3,718) under `--gcode 1`; appended 5 / 50 / 160 Mb host Jaccard hits 0.959 / 0.889 / 0.844.
+- **Streaming memory and GRCh38.p14 scale:** On 16 CPU threads, a 250-Mb human chr1-length run peaks at 7.34 GiB RSS (vs 6.78 GiB `ab-initio`). On pre-split commit `34ed8b5c` (pooled splice weight; identical streaming I/O), whole 3.09 Gb human GRCh38.p14 calls 19,228 genes in 114.2 min on 32 CPU threads (7.24 GiB Python / 19.65 GiB peak RSS).
+- **Cutoff and genetic-code scope:** Symmetric Stage-3 shuffled decoys drop ~140x, so the fixed 2.5-nat floor (`coding_nats >= 4.0`) is typically operative (18/27 real open targets). Genetic code 6 is refused loudly with exit 2 and no output file (0 Table-6 training genomes; use `--model ab-initio`, where *P. tetraurelia* scores 70.98 / 46.83 and *T. thermophila* 74.49 / 47.70).
+- **Runtime, scratch, and PR #10:** Default universal runs ~8.9x slower than `ab-initio` on 16 CPU threads (up to 18.8x on *T. gondii*) and uses ~10 B/bp `$TMPDIR` scratch (up to ~21–23 B/bp on < 10 Mb genomes). Includes locus-scoped GTF/GFF3 evidence grouping (PR #10) and leaves 7 open constant cliffs.
+- **Measured trade-offs:** Small dips occur on Table-4 *M. florum* (95.82 to 95.12 exon F1), Table-4 *M. pneumoniae* (77.06 to 75.11), phage T4 (86.51 to 85.61), `CAG_div30` (22 to 24 false calls), and `GAA_div30` under forced `--gcode 1` (152 to 381).
+
+#### Sealed Unseen-Genus Eukaryotic Suite (`gen_2`, 16 Genomes, 526.9 Mb, 64,326 Loci, 0 Genus Overlap)
+
+| Method (Hardware) | Nt F1 | Exon F1 | Intron F1 | Gene F1 | CDS Ov50 F1 | Mean Wall | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **SCANSION v1.5.0** (8t CPU, 1.54 MB) | 86.83 | **76.50** | **80.74** | **41.08** | **84.41** | 620.3 s | 2.69 GiB |
+| Helixer 0.3.8 (H100 GPU, 4 clade models) | **87.88** | 73.98 | 75.96 | 40.19 | 83.93 | 137.2 s | 6.47 GiB |
+| SCANSION v1.4.5 (8t CPU, `ab-initio`) | 75.97 | 59.62 | 65.51 | 21.77 | 70.86 | 51.6 s | 2.68 GiB |
+| AUGUSTUS 3.5.0 (16w CPU, clade model) | 68.74 | 56.37 | 59.82 | 21.64 | 63.44 | 220.4 s | 0.69 GiB |
+
+#### Open Development Eukaryotic Suite (16t CPU)
+
+| Open Eukaryotic Benchmark (16t CPU) | v1.5.0 `ab-initio` Ex / Gn | v1.5.0 `universal` Ex / Gn | Delta (Ex / Gn) | Helixer 0.3.8 Ex / Gn |
+|---|---:|---:|---:|---:|
+| *H. sapiens* chr19 | 50.08 / 10.15 | **72.38 / 35.72** | +22.30 / +25.57 | 75.71 / 41.24 |
+| *G. gallus* chr10 | 60.84 / 6.95 | **83.27 / 33.13** | +22.43 / +26.18 | 82.24 / 34.97 |
+| *X. tropicalis* chr10 | 70.73 / 17.71 | **85.58 / 46.51** | +14.85 / +28.80 | 79.68 / 26.93 |
+| *A. mellifera* LG1 | 75.57 / 40.14 | **83.66 / 56.51** | +8.09 / +16.37 | 83.92 / 59.61 |
+| *A. gambiae* 2R | 65.67 / 37.05 | **75.78 / 52.89** | +10.11 / +15.84 | 75.40 / 52.21 |
+| *Z. mays* chr10 | 38.65 / 13.34 | **61.80 / 36.26** | +23.15 / +22.92 | 73.50 / 54.19 |
+| *P. trichocarpa* chr19 | 50.33 / 20.02 | **76.05 / 50.21** | +25.72 / +30.19 | 79.15 / 59.57 |
+| *F. graminearum* PH-1 | 64.61 / 49.09 | **69.09 / 55.16** | +4.48 / +6.07 | 58.96 / 43.03 |
+| *U. maydis* | 58.67 / 61.11 | **77.71 / 78.46** | +19.04 / +17.35 | 71.29 / 72.13 |
+| **9-genome mean** | **59.46 / 28.40** | **76.15 / 49.43** | **+16.69 / +21.03** | **75.54 / 49.32** |
 
 ### What's New in v1.4.5
 

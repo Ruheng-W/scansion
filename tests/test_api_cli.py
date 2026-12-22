@@ -51,7 +51,7 @@ def test_cli_predict_gff3_gtf_faa_and_evidence(tmp_path: Path):
     out_diag = tmp_path / "diag.json"
 
     cmd = [
-        sys.executable, "-m", "scansion.cli", "predict",
+        sys.executable, "-m", "scansion.cli", "predict", "--model", "ab-initio",
         str(fa), "-o", str(out_gff), "--gtf", str(out_gtf), "--faa", str(out_faa),
         "--rna", str(weft_gtf), "--proteins", str(parallax_tsv),
         "--diag-json", str(out_diag), "-t", "4",

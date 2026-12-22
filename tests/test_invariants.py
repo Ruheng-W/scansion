@@ -18,7 +18,7 @@ def _random_dna(length: int, gc: float, seed: int) -> str:
 def test_random_dna_zero_hallucinations(gc: float, seed: int):
     """Random DNA across GC regimes (30%, 50%, 68%) MUST yield 0 hallucinated genes."""
     seq = _random_dna(250_000, gc=gc, seed=seed)
-    res = scansion.predict_genes({"rand_contig": seq}, threads=4)
+    res = scansion.predict_genes({"rand_contig": seq}, threads=4, model="ab-initio")
     assert res.diagnostics.n_genes_final == 0
     assert len(res.genes) == 0
 
@@ -26,7 +26,7 @@ def test_random_dna_zero_hallucinations(gc: float, seed: int):
 def test_tandem_microsatellite_zero_hallucinations():
     """Trinucleotide & hexanucleotide microsatellite arrays MUST yield 0 hallucinated genes."""
     seq = ("CAGCAGCAG" * 5000) + ("AATTCC" * 5000) + _random_dna(100_000, 0.50, 404)
-    res = scansion.predict_genes({"microsat": seq}, threads=4)
+    res = scansion.predict_genes({"microsat": seq}, threads=4, model="ab-initio")
     assert len(res.genes) == 0
 
 
@@ -43,8 +43,8 @@ def test_deterministic_across_threads():
         parts.append(_random_dna(400, 0.40, 10 + i))
     contig = "".join(parts)
 
-    r1 = scansion.predict_genes({"c1": contig}, threads=1)
-    r4 = scansion.predict_genes({"c1": contig}, threads=4)
+    r1 = scansion.predict_genes({"c1": contig}, threads=1, model="ab-initio")
+    r4 = scansion.predict_genes({"c1": contig}, threads=4, model="ab-initio")
     assert len(r1.genes) >= 35
     sig1 = [(g.chrom, g.strand, tuple(g.exons)) for g in r1.genes]
     sig4 = [(g.chrom, g.strand, tuple(g.exons)) for g in r4.genes]
@@ -64,16 +64,16 @@ def test_contig_permutation_and_rc_invariance():
 
     c1 = make_contig(100)
     c2 = make_contig(500)
-    rf = scansion.predict_genes({"c1": c1, "c2": c2}, threads=4)
-    rr = scansion.predict_genes({"c2": c2, "c1": c1}, threads=4)
+    rf = scansion.predict_genes({"c1": c1, "c2": c2}, threads=4, model="ab-initio")
+    rr = scansion.predict_genes({"c2": c2, "c1": c1}, threads=4, model="ab-initio")
     sf = {(g.chrom, g.strand, tuple(g.exons)) for g in rf.genes}
     sr = {(g.chrom, g.strand, tuple(g.exons)) for g in rr.genes}
     assert sf == sr
 
     # Reverse-complement invariance check
     L1 = len(c1)
-    r_orig = scansion.predict_genes({"c1": c1}, threads=4)
-    r_rc = scansion.predict_genes({"c1": revcomp(c1)}, threads=4)
+    r_orig = scansion.predict_genes({"c1": c1}, threads=4, model="ab-initio")
+    r_rc = scansion.predict_genes({"c1": revcomp(c1)}, threads=4, model="ab-initio")
     s_orig = {(g.strand, tuple(g.exons)) for g in r_orig.genes}
     s_rc_mir = {
         ("-" if g.strand == "+" else "+", tuple(sorted((L1 - e + 1, L1 - s + 1) for s, e in g.exons)))

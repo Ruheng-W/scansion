@@ -39,7 +39,7 @@ def test_gff3_emits_matching_exon_and_cds_rows(tmp_path: Path):
     fa.write_text(">syn1\n" + "".join(seq_parts) + "\n")
     gff = tmp_path / "syn.gff3"
     diag = tmp_path / "syn.diag.json"
-    res = scansion.annotate(str(fa), str(gff), threads=2)
+    res = scansion.annotate(str(fa), str(gff), threads=2, model="ab-initio")
     assert len(res.genes) >= 10
     rows = [l.rstrip("\n").split("\t") for l in gff.read_text().splitlines() if l and not l.startswith("#")]
     ex_rows = [(r[0], r[3], r[4], r[6], r[7]) for r in rows if r[2] == "exon"]
