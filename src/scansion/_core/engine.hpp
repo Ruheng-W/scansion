@@ -1107,9 +1107,12 @@ struct UniversalBundle {
     double w_acceptor = 0.0;
     double w_start = 0.0;
     double l_cds = 0.0;
+    double s_int = 0.0;
     double base_body_scale = 1.0;
     double quant_scale = 8.0;
     bool floor_off = false;
+    double lut_uint[256]{};
+    double lut_uex[256]{};
     struct Rec { uint32_t p; float s; };
     struct SiteIdx { uint64_t off; uint32_t ne; };
     struct BodyIdx { uint64_t off; uint32_t L; };
@@ -1194,8 +1197,10 @@ struct UniversalBundle {
 
     PReadFile sites_file;
     PReadFile body_file;
+    PReadFile ibody_file;
     std::unordered_map<std::string, SiteIdx> site_idx;
     std::unordered_map<std::string, BodyIdx> body_idx;
+    std::unordered_map<std::string, BodyIdx> ibody_idx;
 
     UniversalBundle() = default;
     UniversalBundle(const UniversalBundle&) = delete;
@@ -1222,9 +1227,19 @@ struct UniversalBundle {
                     else if (k == "base_body_scale") ub.base_body_scale = std::clamp(val, 0.0, 1.0);
                     else if (k == "quant_scale") ub.quant_scale = std::max(1.0, val);
                     else if (k == "floor_off") ub.floor_off = (val != 0.0);
+                    else if (k == "s_int") ub.s_int = std::max(0.0, val);
                 }
             }
             std::fclose(pf);
+        }
+        if (ub.s_int > 0.0) {
+            for (int qi = -128; qi <= 127; ++qi) {
+                const uint8_t idx = static_cast<uint8_t>(static_cast<int8_t>(qi));
+                const double lv = double(qi) / ub.quant_scale;
+                ub.lut_uint[idx] = ub.s_int * lv;
+                const double sp = (lv > 25.0) ? lv : ((lv < -30.0) ? 0.0 : std::log1p(std::exp(lv)));
+                ub.lut_uex[idx] = ub.s_int * sp;
+            }
         }
         if (ub.w_donor > 0.0 || ub.w_acceptor > 0.0 || ub.w_start > 0.0) {
             const std::string sp = dir + "/net_sites.bin";
@@ -1284,6 +1299,36 @@ struct UniversalBundle {
                     }
                 }
                 off += 3ULL * uint64_t(L);
+            }
+        }
+        if (ub.s_int > 0.0) {
+            const std::string ip = dir + "/net_ibody.bin";
+            if (!ub.ibody_file.open(ip)) {
+                throw std::runtime_error("UniversalBundle: failed to open " + ip);
+            }
+            uint32_t nb = 0; uint64_t off = 0;
+            if (!ub.ibody_file.read_at(&nb, 4, off)) {
+                throw std::runtime_error("UniversalBundle: truncated header in " + ip);
+            }
+            off += 4;
+            for (uint32_t i = 0; i < nb; ++i) {
+                uint32_t kl = 0;
+                if (!ub.ibody_file.read_at(&kl, 4, off)) throw std::runtime_error("UniversalBundle: truncated key len in " + ip);
+                off += 4;
+                std::string k(kl, char(0));
+                if (!ub.ibody_file.read_at(k.data(), kl, off)) throw std::runtime_error("UniversalBundle: truncated key in " + ip);
+                off += kl;
+                uint32_t L = 0;
+                if (!ub.ibody_file.read_at(&L, 4, off)) throw std::runtime_error("UniversalBundle: truncated length in " + ip);
+                off += 4;
+                ub.ibody_idx.emplace(std::move(k), BodyIdx{off, L});
+                if (L > 0) {
+                    int8_t tail = 0;
+                    if (!ub.ibody_file.read_at(&tail, 1, off + uint64_t(L) - 1ULL)) {
+                        throw std::runtime_error("UniversalBundle: truncated ibody payload in " + ip);
+                    }
+                }
+                off += uint64_t(L);
             }
         }
         ub.active = true;
@@ -1383,6 +1428,61 @@ struct UniversalBundle {
                         acc += sc_c * (double(f0[lp]) + double(f1[lp + 1]) + double(f2[lp + 2]));
                     }
                     pref.pref[f][k + 1] += acc;
+                }
+            }
+        }
+    }
+
+    void apply_to_intron(const std::string& id_prefix, char st_ch, size_t win_lo, size_t Wlen, size_t full_len,
+                         CodingModel::FramePrefixSums& pref, std::vector<SparseEvent>& events,
+                         std::vector<double>& out_intron_pref) const {
+        out_intron_pref.clear();
+        if (!active || full_len < 200 || s_int <= 0.0) return;
+        const std::string bkey = id_prefix + "|" + st_ch;
+        if (!ibody_file.is_open()) throw std::runtime_error("UniversalBundle: net_ibody.bin not open for " + bkey);
+        auto it = ibody_idx.find(bkey);
+        if (it == ibody_idx.end()) {
+            throw std::runtime_error("UniversalBundle: missing expected ibody track " + bkey);
+        }
+        const uint64_t base_off = it->second.off;
+        const size_t L = it->second.L;
+        if (L != full_len) {
+            throw std::runtime_error("UniversalBundle: ibody track length mismatch for " + bkey);
+        }
+        if (win_lo >= L) return;
+        const size_t rlen = std::min(Wlen, L - win_lo);
+        std::vector<int8_t> ib(rlen);
+        if (rlen > 0 && !ibody_file.read_at(ib.data(), rlen, base_off + uint64_t(win_lo))) {
+            throw std::runtime_error("UniversalBundle: short read in apply_to_intron for " + bkey);
+        }
+        out_intron_pref.assign(Wlen + 1, 0.0);
+        double iacc = 0.0;
+        for (size_t p = 0; p < Wlen; ++p) {
+            if (p < rlen) iacc += lut_uint[static_cast<uint8_t>(ib[p])];
+            out_intron_pref[p + 1] = iacc;
+        }
+        if (rlen >= 3) {
+            for (int f = 0; f < 3; ++f) {
+                pref.uex_pref[f].assign(pref.pref[f].size(), 0.0);
+                const size_t nc = (Wlen >= size_t(f) + 3) ? (Wlen - size_t(f)) / 3 : 0;
+                double eacc = 0.0;
+                for (size_t k = 0; k < nc && (k + 1) < pref.pref[f].size(); ++k) {
+                    const size_t lp = size_t(f) + 3 * k;
+                    if (lp + 2 < rlen) {
+                        eacc += lut_uex[static_cast<uint8_t>(ib[lp])]
+                              + lut_uex[static_cast<uint8_t>(ib[lp + 1])]
+                              + lut_uex[static_cast<uint8_t>(ib[lp + 2])];
+                    }
+                    pref.pref[f][k + 1] += eacc;
+                    pref.uex_pref[f][k + 1] = eacc;
+                }
+            }
+            for (auto& ev : events) {
+                if (ev.kind == EV_STOP && size_t(ev.pos) + 2 < rlen) {
+                    const double stop_u = lut_uex[static_cast<uint8_t>(ib[ev.pos])]
+                                        + lut_uex[static_cast<uint8_t>(ib[ev.pos + 1])]
+                                        + lut_uex[static_cast<uint8_t>(ib[ev.pos + 2])];
+                    ev.bnd_score = float(double(ev.bnd_score) + stop_u);
                 }
             }
         }
@@ -1976,11 +2076,15 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             const double bbs_u = (apply_univ && ub.active && ub.l_cds > 0.0) ? ub.base_body_scale : 1.0;
             auto pref = cm.build_prefix_sums(wseq, wgc, bg, wtan, pll_ptr, &wdm, gcode, bbs_u);
             auto events = extract_sparse_events(wseq, bs, wev, im_use.enabled, bs.allow_alt_starts, use_iir, gcode);
+            std::vector<double> int_pref;
             if (apply_univ && ub.active) {
                 const std::string cid = "C" + std::to_string(tk.ci);
                 const char st_ch = tk.is_minus ? '-' : '+';
                 ub.apply_to_events(cid, st_ch, tk.win_lo, tk.win_hi, full_L, events);
                 ub.apply_to_body(cid, st_ch, tk.win_lo, wseq.size(), full_L, pref);
+                if (kn_ptr != nullptr) {
+                    ub.apply_to_intron(cid, st_ch, tk.win_lo, wseq.size(), full_L, pref, events, int_pref);
+                }
             }
             bool p5 = cfg.allow_partial && (tk.win_lo == 0);
             bool p3 = cfg.allow_partial && (tk.win_hi == full_L);
@@ -1988,7 +2092,8 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 ? decode_strand_fb_mea(
                     contigs[tk.ci].name, '+', wseq, pref, im_use, wev, events, p5, p3, gcode,
                     wgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_ptr, nullptr, nullptr,
-                    (apply_univ && ub.active && ub.floor_off)
+                    (apply_univ && ub.active && ub.floor_off),
+                    int_pref.empty() ? nullptr : int_pref.data()
                 )
                 : decode_strand_exact(
                     contigs[tk.ci].name, '+', wseq, pref, bs, im_use, wev, events, allow_ov, p5, p3, gcode,
@@ -2721,14 +2826,18 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                 const double dbbs_u = (ub.active && ub.l_cds > 0.0) ? ub.base_body_scale : 1.0;
                 auto dpref = cod_model.build_prefix_sums(dseq, dgc, bg, dtand, nullptr, nullptr, gcode, dbbs_u);
                 auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
+                std::vector<double> dint_pref;
                 if (ub.active) {
                     const std::string did = "D" + std::to_string(di);
                     const char st_ch = is_m ? '-' : '+';
                     ub.apply_to_events(did, st_ch, 0, dseq.size(), dseq.size(), devents);
                     ub.apply_to_body(did, st_ch, 0, dseq.size(), dseq.size(), dpref);
+                    if (kn_dec_ptr != nullptr) {
+                        ub.apply_to_intron(did, st_ch, 0, dseq.size(), dseq.size(), dpref, devents, dint_pref);
+                    }
                 }
                 auto dres = (kn_dec_ptr != nullptr)
-                    ? decode_strand_fb_mea("decoy", is_m ? '-' : '+', dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_dec_ptr, nullptr, nullptr, (ub.active && ub.floor_off))
+                    ? decode_strand_fb_mea("decoy", is_m ? '-' : '+', dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_dec_ptr, nullptr, nullptr, (ub.active && ub.floor_off), dint_pref.empty() ? nullptr : dint_pref.data())
                     : decode_strand_exact("decoy", is_m ? '-' : '+', dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
                 for (const auto& g : dres.genes) per_dec[ti].push_back(g.score_nats);
             } catch (const std::exception& ex) {
@@ -2826,7 +2935,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             if (std::fclose(gf) != 0) throw std::runtime_error("Universal plan: close failed for " + gp);
         }
         if (has_global_coding && !out.genes.empty()) {
-            struct BCalRec { uint32_t ci; uint8_t si; uint8_t fr; uint8_t y; uint8_t pad; uint32_t pos; float base_llr; };
+            struct BCalRec { uint32_t ci; uint8_t si; uint8_t fr; uint8_t y; uint8_t pad; uint32_t pos; uint32_t n_cod; float base_llr; };
             std::vector<BCalRec> bcal;
             std::unordered_map<std::string, size_t> c2idx;
             for (size_t ci = 0; ci < NC; ++ci) c2idx[contigs[ci].name] = ci;
@@ -2877,23 +2986,25 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                         const std::vector<uint8_t>* wrp = nullptr;
                         if (rp) { wrep.assign(rp->begin() + wlo, rp->begin() + whi); wrp = &wrep; }
                         auto wpref = cod_model.build_prefix_sums(wseq, wgc, bg, wtand, nullptr, wrp, gcode);
-                        auto eval_win60 = [&](size_t gpos, int f) -> float {
-                            if (gpos < wlo || gpos + 60 > whi) return 0.0f;
+                        auto eval_span = [&](size_t gpos, int f, size_t ncod) -> float {
+                            if (ncod == 0 || gpos < wlo || gpos + ncod * 3 > whi) return 0.0f;
                             const size_t lp = gpos - wlo;
                             if (lp < size_t(f)) return 0.0f;
                             const size_t k0 = (lp - size_t(f)) / 3;
-                            const size_t k1 = k0 + 20;
+                            const size_t k1 = k0 + ncod;
                             if (k1 >= wpref.pref[f].size()) return 0.0f;
-                            return float(wpref.pref[f][k1] - wpref.pref[f][k0]);
+                            return float((wpref.pref[f][k1] - wpref.pref[f][k0]) / double(ncod));
                         };
-                        auto is_stop_free60 = [&](size_t gpos) -> bool {
-                            if (gpos < wlo || gpos + 60 > whi) return false;
+                        auto max_stop_free_codons = [&](size_t gpos, size_t max_cod) -> size_t {
+                            if (gpos < wlo || gpos + 3 > whi) return 0;
                             const size_t lp = gpos - wlo;
-                            for (size_t o = 0; o < 60; o += 3) {
-                                uint8_t a = wseq[lp + o], b = wseq[lp + o + 1], c = wseq[lp + o + 2];
-                                if (a >= 4 || b >= 4 || c >= 4 || is_stop_idx((a << 4) | (b << 2) | c, gcode)) return false;
+                            size_t c = 0;
+                            while (c < max_cod && lp + (c + 1) * 3 <= (whi - wlo)) {
+                                uint8_t a = wseq[lp + c * 3], b = wseq[lp + c * 3 + 1], d = wseq[lp + c * 3 + 2];
+                                if (a >= 4 || b >= 4 || d >= 4 || is_stop_idx((a << 4) | (b << 2) | d, gcode)) break;
+                                ++c;
                             }
-                            return true;
+                            return c;
                         };
                         while (idx_g < gsp.size() && gsp[idx_g].hi + 600 <= whi) {
                             const PredictedGene* gp = gsp[idx_g].g;
@@ -2913,26 +3024,44 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                                     f_acc += len;
                                 }
                             }
-                            if (best_b - best_a >= 90) {
-                                size_t mid = best_a + (best_b - best_a - 60) / 2;
-                                while (mid % 3 != best_f && mid + 60 < best_b) ++mid;
-                                if (mid >= wlo && mid + 60 <= best_b && mid + 60 <= whi && is_stop_free60(mid)) {
-                                    int f_true = int((mid - wlo) % 3);
-                                    bcal.push_back({uint32_t(ci), uint8_t(si), 0, 1, 0, uint32_t(mid), eval_win60(mid, f_true)});
-                                    if (is_stop_free60(mid + 1))
-                                        bcal.push_back({uint32_t(ci), uint8_t(si), 1, 0, 0, uint32_t(mid), eval_win60(mid + 1, (f_true + 1) % 3)});
-                                    if (is_stop_free60(mid + 2))
-                                        bcal.push_back({uint32_t(ci), uint8_t(si), 2, 0, 0, uint32_t(mid), eval_win60(mid + 2, (f_true + 2) % 3)});
-                                }
-                            }
-                            int n_neg_added = 0;
-                            for (size_t off_u = 180; off_u <= 3000 && n_neg_added < 2; off_u += 90) {
-                                if (gsp[idx_g].lo < wlo + off_u + 60) break;
-                                size_t fpos = gsp[idx_g].lo - off_u;
-                                if (is_stop_free60(fpos)) {
-                                    int ff = int((fpos - wlo) % 3);
-                                    bcal.push_back({uint32_t(ci), uint8_t(si), 0, 0, 0, uint32_t(fpos), eval_win60(fpos, ff)});
-                                    ++n_neg_added;
+                            // Align to exact whole interior codons of the gene's own biological longest exon (ZERO magic window length!)
+                            size_t ea = best_a;
+                            while (ea % 3 != best_f && ea < best_b) ++ea;
+                            size_t eb = best_b;
+                            if (eb > ea + 3) eb -= 3;  // exclude terminal stop codon if final exon
+                            size_t ncod_ex = (eb > ea) ? ((eb - ea) / 3) : 0;
+                            if (ncod_ex >= 3 && ea >= wlo && ea + ncod_ex * 3 <= whi) {
+                                size_t sf_ex = max_stop_free_codons(ea, ncod_ex);
+                                if (sf_ex >= 3) {
+                                    int f_true = int((ea - wlo) % 3);
+                                    bcal.push_back({uint32_t(ci), uint8_t(si), 0, 1, 0, uint32_t(ea), uint32_t(sf_ex), eval_span(ea, f_true, sf_ex)});
+                                    // Wrong frames (+1, +2) inside the exact same exon (longest stop-free prefix, >= 3 codons)
+                                    size_t sf1 = max_stop_free_codons(ea + 1, sf_ex);
+                                    if (sf1 >= 3)
+                                        bcal.push_back({uint32_t(ci), uint8_t(si), 1, 0, 0, uint32_t(ea), uint32_t(sf1), eval_span(ea + 1, (f_true + 1) % 3, sf1)});
+                                    size_t sf2 = max_stop_free_codons(ea + 2, sf_ex);
+                                    if (sf2 >= 3)
+                                        bcal.push_back({uint32_t(ci), uint8_t(si), 2, 0, 0, uint32_t(ea), uint32_t(sf2), eval_span(ea + 2, (f_true + 2) % 3, sf2)});
+                                    // Adjacent upstream intergenic stop-free span right outside the gene (ZERO 180-bp magic offset!)
+                                    size_t target_c = sf_ex;
+                                    size_t prev_hi = (idx_g > 0) ? gsp[idx_g - 1].hi : wlo;
+                                    size_t scan_lo = std::max(wlo, prev_hi);
+                                    if (gsp[idx_g].lo > scan_lo + 9) {
+                                        // Find longest stop-free non-coding run inside upstream intergenic space [scan_lo, gsp[idx_g].lo) (capped at target_c)
+                                        size_t cur_p = gsp[idx_g].lo - 3;
+                                        int n_ig = 0;
+                                        while (cur_p >= scan_lo + 9 && n_ig < 1) {
+                                            size_t try_lo = (cur_p > scan_lo + target_c * 3) ? (cur_p - target_c * 3) : scan_lo;
+                                            size_t sf_ig = max_stop_free_codons(try_lo, std::min(target_c, (cur_p - try_lo) / 3));
+                                            if (sf_ig >= 3) {
+                                                int ff = int((try_lo - wlo) % 3);
+                                                bcal.push_back({uint32_t(ci), uint8_t(si), 0, 0, 0, uint32_t(try_lo), uint32_t(sf_ig), eval_span(try_lo, ff, sf_ig)});
+                                                ++n_ig;
+                                            }
+                                            if (try_lo <= scan_lo) break;
+                                            cur_p = try_lo;
+                                        }
+                                    }
                                 }
                             }
                             ++idx_g;
@@ -3058,12 +3187,16 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
                         auto devents = extract_sparse_events(dseq, bnd, empty_ev, im.enabled, bnd.allow_alt_starts, true, gcode);
                         const std::string dpfx = "D" + std::to_string(di);
                         const char dst_ch = is_m ? '-' : '+';
+                        std::vector<double> hint_pref;
                         if (ub.active) {
                             ub.apply_to_events(dpfx, dst_ch, 0, dseq.size(), dseq.size(), devents);
                             ub.apply_to_body(dpfx, dst_ch, 0, dseq.size(), dseq.size(), dpref);
+                            if (kn_h_ptr != nullptr) {
+                                ub.apply_to_intron(dpfx, dst_ch, 0, dseq.size(), dseq.size(), dpref, devents, hint_pref);
+                            }
                         }
                         auto dres = (kn_h_ptr != nullptr)
-                            ? decode_strand_fb_mea("decoy", dst_ch, dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_h_ptr, nullptr, nullptr, (ub.active && ub.floor_off))
+                            ? decode_strand_fb_mea("decoy", dst_ch, dseq, dpref, im, empty_ev, devents, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag, kn_h_ptr, nullptr, nullptr, (ub.active && ub.floor_off), hint_pref.empty() ? nullptr : hint_pref.data())
                             : decode_strand_exact("decoy", dst_ch, dseq, dpref, bnd, im, empty_ev, devents, operon_ov, cfg.allow_partial, cfg.allow_partial, gcode, dgc.gc_bin.data(), &bg.neg_log_p0_ag);
                         for (const auto& g : dres.genes) per_ds[ti].push_back(g.score_nats);
                     } catch (const std::exception& ex) {

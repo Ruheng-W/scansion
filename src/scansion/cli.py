@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gcode", default="auto", help="Genetic code table: auto (default), 1, 4, 6, or 11.")
     p.add_argument("--no-partial", action="store_true", help="Disable open partial-ORF calls at contig boundaries.")
     p.add_argument("--model", choices=("universal", "ab-initio"), default="universal",
-                   help="Prediction model: universal (default, bundled 1.54 MB INT8 ONNX) or ab-initio (temporary training-free fallback for genetic code 6 or fast zero-neural runs).")
+                   help="Prediction model: universal (default, bundled 2.31 MB folded INT8 ONNX on CPU, automatic CUDA FP16 when onnxruntime-gpu is installed) or ab-initio (temporary training-free fallback for genetic code 6 or fast zero-neural runs).")
     p.add_argument("--diag-json", type=Path, default=None, help="Optional path to write diagnostic summary JSON.")
     return parser
 

@@ -851,6 +851,8 @@ struct CodingModel {
             return stops[f][k1] == stops[f][k0];
         }
 
+        std::array<std::vector<double>, 3> uex_pref;
+
         // O(1) exact stop-conditioned coding score over all complete codons in [a, b) in frame f!
         inline double query(int f, size_t a, size_t b) const noexcept {
             if (b < a + 3) return 0.0;
@@ -858,6 +860,19 @@ struct CodingModel {
             size_t k1 = (b - 3 < size_t(f)) ? 0 : ((b - 3 - f) / 3 + 1);
             if (k1 <= k0) return 0.0;
             return pref[f][k1] - pref[f][k0];
+        }
+
+        // Pure reading-frame coding score (excluding non-coding Intron-vs-IG gauge restoration u_ex)
+        inline double query_pure_coding(int f, size_t a, size_t b) const noexcept {
+            if (b < a + 3) return 0.0;
+            size_t k0 = (a <= size_t(f)) ? 0 : ((a - f + 2) / 3);
+            size_t k1 = (b - 3 < size_t(f)) ? 0 : ((b - 3 - f) / 3 + 1);
+            if (k1 <= k0) return 0.0;
+            double raw = pref[f][k1] - pref[f][k0];
+            if (!uex_pref[f].empty() && k1 < uex_pref[f].size()) {
+                raw -= (uex_pref[f][k1] - uex_pref[f][k0]);
+            }
+            return raw;
         }
     };
 

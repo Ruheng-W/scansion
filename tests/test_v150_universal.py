@@ -75,13 +75,13 @@ def test_universal_fails_loudly_when_onnxruntime_missing(tmp_path: Path, monkeyp
 
 def test_bundled_onnx_sha256_verified_and_tamper_rejected(tmp_path: Path, monkeypatch):
     mp, meta = _load_bundled_model()
-    assert mp.is_file() and mp.stat().st_size < 2_000_000
+    assert mp.is_file() and mp.stat().st_size < 3_000_000
     assert len(meta["sha256"]) == 64 and len(meta["site_log_shifts"]) == 3
 
     bad_dir = tmp_path / "models"
     bad_dir.mkdir()
     (bad_dir / meta["filename"]).write_bytes(b"corrupted_onnx_bytes")
-    (bad_dir / "universal_v1_meta.json").write_text(json.dumps(meta))
+    (bad_dir / "universal_v2_meta.json").write_text(json.dumps(meta))
     import scansion.universal as umod
     monkeypatch.setattr(umod, "__file__", str(tmp_path / "universal.py"))
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):

@@ -6,14 +6,14 @@ https://github.com/user-attachments/assets/a731adfb-f17b-4656-88f0-ac0be8573704
 
 **Zero-retrain eukaryotic and prokaryotic gene prediction with zero tuning knobs.**
 
-SCANSION (v1.6.0) annotates protein-coding genes directly from raw genomic FASTA (`.fa`, `.fna`, or `.fa.gz`) using one bundled 1.54 MB universal INT8 ONNX model paired with a self-calibrating C++20/OpenMP decoder (`pip install scansion`, zero clade presets or manual retraining). Pass `--model ab-initio` for fast training-free runs or genetic code 6 ciliates until GPU FP16 acceleration and native code-6 training arrive in v1.7.0. Optional RNA-seq and cross-species protein alignments enter the same unified model.
+SCANSION (v1.7.0) predicts protein-coding genes from raw genomic FASTA (`.fa`, `.fna`, `.fa.gz`) with a bundled universal neural model (folded INT8 on CPU, automatic CUDA FP16 with `onnxruntime-gpu`) and a self-calibrating C++20/OpenMP decoder (`pip install scansion`). Pass `--model ab-initio` for training-free or code-6 runs; RNA-seq and protein hints enter the same model.
 
 ![SCANSION v1.4.0 Benchmark Overview](figures/fig_v140_benchmarks.png)
 
 
-## Known issues (1.6.0)
+## Known issues (1.7.0)
 
-*(Items 3–5 below carry forward audited 1.4.3 open-benchmark measurements not targeted by v1.4.4.)*
+*(Items 3–5 below carry forward earlier v1.4.3–v1.4.5 baseline notes that predate the v1.7.0 tandem-repeat and reversed-DNA reductions summarized below.)*
 
 - **Hard-masked genomes are fixed for long masked blocks (maize, human) and not for dense short ones:** On WindowMasker-masked *F. graminearum* (7.02% `N`, 108,185 ~19-bp runs hitting 92% of genes), v1.4.4 reaches 12.78 exon F1 vs 64.38 unmasked (reverse-complement agreement 0.62 in 1.4.4, now 1.0000 in 1.4.5 via input canonicalization; still near the 1.2-nat splice gate). Prefer unmasked or soft-masked FASTAs for dense short masks.
 - **Sites with `N` inside splice WAM windows:** Placing `N` in the splice windows of 50%–90% of reference introns keeps splicing ON (66.32 to 63.25 exon F1), whereas at 100% the Stage-1 gate sits at 1.195 vs 1.2 and flips OFF (7.70 vs 70.06 in 1.4.3, where `N` acted as an intron marker; real masks hit 1%–11% of introns).
@@ -27,6 +27,32 @@ SCANSION (v1.6.0) annotates protein-coding genes directly from raw genomic FASTA
 - **Splicing enabled on an intronless genome:** On intronless kinetoplastid *Leishmania major* Friedlin (`lmajor_full`, 32.9 Mb, 0 reference introns), 1.4.3 erroneously enables splicing (`splicing_enabled=True`), scoring 67.75% exon F1 / 70.06% gene F1.
 - **Reverse-complement and contig-order invariance (whole-assembly exact in 1.4.5; residual edit sensitivity):** Whole-assembly reverse-complementation and contig reordering now yield 1.0000 exact-gene agreement (0 differing genes) across all six tested whole genomes (*E. coli*, *S. cerevisiae*, *F. graminearum*, *Z. mays* chr10, *U. maydis*, and *L. major*) as well as active `--rna` and `--proteins` runs via fixed internal contig canonicalization. Because residual inner-step asymmetry remains (uncanonicalized Layer-1 RC agreement: 0.9973 *E. coli*, 0.9762 *S. cerevisiae* vs 0.9935 in 1.4.4, 0.9422 *F. graminearum*, 0.7504 *Z. mays* chr10 vs 0.2903), terminal-base edits that flip a contig's chosen orientation can still move calls (11 genes on *E. coli*, 94 on *S. cerevisiae*; ~5%–6% borderline calls on *F. graminearum* even without flipping). 3-run repeat determinism remains exact (0.0 pp, bit-identical GFF3).
 - **Vertebrate 5-seed gene-structure variability:** Across 5 seeds, chicken chr10 flips 30.0% of complete gene models (vs 30.4% in v1.5.0), while exon F1 stays within 84.9–85.3 (3%–4% exon flips).
+
+### What's New in v1.7.0
+
+- **16.4-kb-context v2 backbone & automatic CUDA FP16:** Trained on 445 RefSeq genomes (zero genus overlap with benchmarks) with genetic-code conditioning, aged-TE plant negatives, and reversed/tandem negatives. Folded INT8 runs on CPU; CUDA FP16 auto-enables with `onnxruntime-gpu`.
+- **Intron-vs-intergenic scoring channel:** Adds a 7th neural channel distinguishing introns from intergenic sequence, calibrated per genome via 2-fold out-of-fold regression with intron-vs-coding specificity gating and exact forward-backward decoding (0 extra bytes on unspliced genomes).
+- **All 9/9 eukaryotes improve (+1.15 exon / +2.84 gene F1):** Mean F1 climbs 78.69 / 55.17 to **79.84 / 58.01**, ahead of Helixer 0.3.8 (75.54 / 49.32) by +4.30 / +8.69. Poplar (**81.41 / 62.22**) beats Helixer on both; maize jumps to **73.69 / 53.91** on CPU (**73.63 / 54.23** on L4 GPU).
+- **Fragmented assemblies, validation genomes, and microbes rise:** Maize N50 50 kb reaches **72.20 / 48.75** (Helixer 39.31 / 22.30), *F. gram* N50 10 kb **66.81 / 47.24**, chicken **81.69 / 26.13**. The 5 validation genomes average 79.64 / 46.39; *M. florum* hits 96.04, *M. pneumoniae* 84.82, T4 88.85.
+- **Mutated-tandem & reversed false calls halved; 0 / 6 spikes:** Spiked *F. graminearum* false calls drop 2 to **0**. Standalone mutated tandems and reversed DNA drop 50.5% auto (5,083 to **2,517**; L1, pseudogene, and RepeatMasker nulls stay flat 125 to 124); append Jaccard hits 0.969 / 0.929 / 0.900.
+- **Canonicalization, all-N invariance (PR #14), and seed stability:** Full-exon vs length-capped upstream IG calibration closes the 60-bp / 180-bp constant (**9** open constants remain after registering the preexisting 4.0-nat floor and 3-codon exon minimum). PR #14 (@kvnloo) gives 0 / 0 diffs on an added all-`N` contig; 5-seed flips drop to 0.0000 / 0.00427.
+- **CPU speed, whole-tree memory, and L4 GPU:** With the 1.51x-MACs/bp v2 backbone, paired 16-thread CPU runs take 1.15x–1.26x vs v1.6.0 (human 335 to 403 s, *A. gambiae* 195 to 231 s, 250-Mb chr1 1,163 to 1,465 s; 8t 1.16x–1.21x) with −4.8% to +6.9% whole-tree RSS (250-Mb chr1 7.95 to 8.50 GB). L4 GPU runs human in 253 s (75.70 / 46.09) and maize in 732 s.
+- **Measured trade-offs:** Open-suite Nt F1 dips on *H. sapiens* (−0.80), *A. mellifera* (−0.33), *G. gallus* (−0.25), and *X. tropicalis* (−0.24) while exon/gene rise on all 9/9. Secondary dips occur on *T. gondii* (−4.13/−3.74, Nt −1.47), `amr_plasmid` (−1.00), *L. major* (−0.58), `val_petromyzon` (−0.43 ex, −1.10 Nt; +1.35 gn), chicken N50 Nt (−0.59), forced `--gcode 1` `GAA_div30`/`reversed_yeast`, `append_160mb` (3 to 4), and INT8/FP32 Jaccard (0.971 to 0.966).
+
+#### Open Development Eukaryotic Suite (v1.7.0 vs v1.6.0, 16t CPU)
+
+| Open Eukaryotic Benchmark (16t CPU) | v1.6.0 `universal` Ex / Gn | v1.7.0 `universal` Ex / Gn | Delta vs v1.6.0 (Ex / Gn) | Helixer 0.3.8 Ex / Gn |
+|---|---:|---:|---:|---:|
+| *H. sapiens* chr19 | 75.10 / 44.55 | 75.37 / **45.42** | +0.27 / +0.87 | **75.71** / 41.24 |
+| *G. gallus* chr10 | 85.12 / 40.74 | **85.56** / **43.71** | +0.44 / +2.97 | 82.24 / 34.97 |
+| *X. tropicalis* chr10 | 87.46 / 53.20 | **88.56** / **58.84** | +1.10 / +5.64 | 79.68 / 26.93 |
+| *A. mellifera* LG1 | 84.98 / 61.02 | **85.40** / **64.27** | +0.42 / +3.25 | 83.92 / 59.61 |
+| *A. gambiae* 2R | 77.69 / 55.92 | **77.91** / **55.93** | +0.22 / +0.01 | 75.40 / 52.21 |
+| *Z. mays* chr10 | 68.46 / 46.67 | **73.69** / 53.91 | +5.23 / +7.24 | 73.50 / **54.19** |
+| *P. trichocarpa* chr19 | 79.45 / 57.14 | **81.41** / **62.22** | +1.96 / +5.08 | 79.15 / 59.57 |
+| *F. graminearum* PH-1 | 69.77 / 56.21 | **70.20** / **56.65** | +0.43 / +0.44 | 58.96 / 43.03 |
+| *U. maydis* | 80.21 / 81.10 | **80.45** / **81.15** | +0.24 / +0.05 | 71.29 / 72.13 |
+| **9-genome mean** | **78.69 / 55.17** | **79.84 / 58.01** | **+1.15 / +2.84** | **75.54 / 49.32** |
 
 ### What's New in v1.6.0
 
@@ -169,7 +195,7 @@ SCANSION runs one unified seven-step pipeline across bacteria, archaea, fungi, i
 4. **Exact sparse event-space DP and final-pass FB-MEA:** Separate U2 (GT/GC–AG) and U12 (AT–AC) banks, 6 split-codon phase states, exact stop-bounded semi-Markov exon lists, and monotone hulls drive EM training, followed by a final-pass exact Forward–Backward MEA decoder over Erlang-2, geometric, and 10-term Gamma–Laplace polymer intron kernels.
 5. **Out-of-fold regime selection:** Overlap-free 2-fold out-of-fold seed scoring certifies genuine coding signal, stratified 4 Mb ACGT comparison selects the genetic code (Tables 1, 4, and 6), and nested spatially held-out comparison decides whether to enable splicing (note: in 1.4.3 this erroneously enables splicing on intronless *L. major*; see Known issues).
 6. **Shuffled-decoy score calibration:** Length-matched Altschul–Erickson dinucleotide-shuffled decoys sampled evenly across all contigs (capped at 10 Mb ACGT) calibrate the final score threshold against `--fdr` on a common coding-plus-boundary scale.
-7. **Single-pass universal neural fusion (default `--model universal`):** Over a single child process `--universal-hook`, the bundled 1.54 MB INT8 dilated ResNet streams 9-channel boundary and frame-body tracks, fits 2-fold out-of-fold BIC-gated site weights and marginal information share `w_body = dll_net / (dll_base + dll_net)` on stop-free 60-bp windows, and decodes `(1 − w_body) · base_llr + (w_body / tau_ar1) · net_llr` symmetrically on contigs and decoys.
+7. **Single-pass universal neural fusion (default `--model universal`):** Over a single child process `--universal-hook`, the bundled 2.31 MB folded INT8 (4.64 MB CUDA FP16) 16.4-kb-context dilated ResNet streams 7-channel body, intron-vs-intergenic, and boundary tracks, fits spatially split 2-fold out-of-fold BIC-gated site weights, biological-exon `w_body = dll_net / (dll_base + dll_net)`, and specificity-gated intron weight `s_int`, and decodes symmetrically on contigs and decoys.
 
 ---
 

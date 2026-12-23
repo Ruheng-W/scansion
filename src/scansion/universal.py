@@ -4,7 +4,7 @@ Design invariants:
   - Default `ab-initio` mode never imports this module and requires zero extra dependencies.
   - `--model universal` requires `onnxruntime` (or `onnxruntime-gpu`) and fails loudly with an
     actionable install command if unavailable (never silently falls back to `ab-initio`).
-  - Verifies SHA-256 of the bundled 1.54 MB INT8 ONNX weights on every load.
+  - Verifies SHA-256 of the bundled 2.31 MB folded INT8 ONNX weights (and 4.43 MB CUDA FP16 when onnxruntime-gpu is installed) on every load.
   - Streams input FASTA contigs lazily from an indexed raw-bytes reader on 64-kb tiles
     (CORE=40,960, MARGIN=12,288, 1.60x overlap) with `intra_op_num_threads=1` tile-parallel
     execution for exact `1t == Nt` bit-determinism and bounded per-contig RAM.
@@ -25,6 +25,7 @@ Design invariants:
 from __future__ import annotations
 
 import hashlib
+import bisect
 import json
 import math
 import os
@@ -49,6 +50,7 @@ for _ch, _v in (
     LUT_FWD[_ch[0]] = _v
 LUT_RC = np.array([3, 2, 1, 0, 4], dtype=np.uint8)
 OH_LUT = np.eye(5, dtype=np.float32)[:, :4]
+OH_LUT_F16 = OH_LUT.astype(np.float16)
 
 
 def _load_onnxruntime():
@@ -62,15 +64,38 @@ def _load_onnxruntime():
         ) from exc
 
 
-def _load_bundled_model(model_path: Optional[Path] = None) -> Tuple[Path, dict]:
+def _load_bundled_model(
+    model_path: Optional[Path] = None,
+    prefer_gpu_fp16: bool = False,
+    gcode: int = 1,
+) -> Tuple[Path, dict]:
     models_dir = Path(__file__).resolve().parent / "models"
-    meta_path = models_dir / "universal_v1_meta.json"
+    meta_path = models_dir / "universal_v2_meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if model_path is not None:
         mp = Path(model_path)
         if not mp.is_file():
             raise FileNotFoundError(f"Custom universal ONNX model not found: {mp}")
         return mp, meta
+    if prefer_gpu_fp16 and meta.get("gpu_fp16_filename"):
+        gp = models_dir / meta["gpu_fp16_filename"]
+        if gp.is_file():
+            gdig = hashlib.sha256(gp.read_bytes()).hexdigest()
+            if gdig != meta["gpu_fp16_sha256"]:
+                raise RuntimeError(
+                    f"Bundled universal GPU FP16 ONNX SHA-256 mismatch: expected {meta['gpu_fp16_sha256']}, got {gdig}"
+                )
+            return gp, meta
+    if int(gcode) == 4 and meta.get("gc4_filename"):
+        mp4 = models_dir / meta["gc4_filename"]
+        if not mp4.is_file():
+            raise FileNotFoundError(f"Bundled universal Table-4 ONNX model missing: {mp4}")
+        d4 = hashlib.sha256(mp4.read_bytes()).hexdigest()
+        if d4 != meta["gc4_sha256"]:
+            raise RuntimeError(
+                f"Bundled universal Table-4 ONNX SHA-256 mismatch: expected {meta['gc4_sha256']}, got {d4}"
+            )
+        return mp4, meta
     mp = models_dir / meta["filename"]
     if not mp.is_file():
         raise FileNotFoundError(f"Bundled universal ONNX model missing: {mp}")
@@ -263,7 +288,8 @@ def _fit_2fold_oof_info_share(fd: Dict[int, List[List[np.ndarray]]]) -> float:
         lln = float(np.sum(yv * zn - np.logaddexp(0.0, zn)))
         dll_n += max(0.0, lln - ll0)
 
-    if dll_n <= 0.0:
+    npos_bcal = int(float(ys[0].sum()) + float(ys[1].sum()))
+    if dll_n <= 0.5 * math.log(max(2, npos_bcal)):
         return 0.0
     return round(float(np.clip(dll_n / (dll_b + dll_n), 0.0, 1.0)), 4)
 
@@ -378,6 +404,173 @@ class _StreamingLag3Stats:
             return 0.0
         r3 = max(0.0, min(0.995, cov / denom))
         return float(round(max(1.0, 3.0 * (1.0 + r3) / max(0.005, 1.0 - r3)), 2))
+
+
+
+def _fit_2fold_oof_segment_sint(
+    fd_seg_ig: Dict[int, List[Tuple[float, float, float, float]]],
+    fd_seg_ic: Dict[int, List[Tuple[float, float, float]]],
+    w_body: float,
+) -> Tuple[bool, float, float, float]:
+    """Cap-free 2-fold OOF segment-level logistic calibration of s_int (Intron vs local length-matched IG).
+
+    Requires BOTH:
+      1. 2-fold OOF within-gene Intron-vs-CDS per-base specificity (rejecting any CDS-leak track), and
+      2. 2-fold OOF biological segment-sum logistic gain P(y_j = Intron | S_j) = sigmoid(b_0 + gamma * S_j)
+         with weakly-informative standardized slope prior l2 = 0.03 / max(1.0, wsum) (sd ~= 4.08) and
+         linear mean-length leverage weights w_eff = w_raw * (2 * L_mean / (L_mean + L_j)).
+    Returns (int_ok, s_int, dll_seg, dll_ic) with s_int = min(w_body, w_body * gamma).
+    """
+    if w_body <= 0.0:
+        return False, 0.0, 0.0, 0.0
+    if len(fd_seg_ig[0]) < 10 or len(fd_seg_ig[1]) < 10 or len(fd_seg_ic[0]) < 10 or len(fd_seg_ic[1]) < 10:
+        return False, 0.0, 0.0, 0.0
+
+    def _fit_weighted_1d(x: np.ndarray, w: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+        wsum = float(np.sum(w))
+        if wsum < 6.0:
+            return 0.0, 0.0
+        wn = w / wsum
+        mx = float(np.dot(wn, x))
+        sx = math.sqrt(max(1e-12, float(np.dot(wn, (x - mx) ** 2))))
+        if sx <= 1e-6:
+            return 0.0, 0.0
+        xz = (x - mx) / sx
+        wy = wn * y
+        p0 = float(np.clip(np.sum(wy), 1e-5, 1.0 - 1e-5))
+        b0 = math.log(p0 / (1.0 - p0))
+        b1 = 0.0
+        l2_n = 0.03 / max(1.0, wsum)
+
+        def _loss(a0: float, a1: float) -> float:
+            z = np.clip(a0 + a1 * xz, -30.0, 30.0)
+            return float(np.sum(wn * np.logaddexp(0.0, z) - wy * z)) + l2_n * a1 * a1
+
+        cur = _loss(b0, b1)
+        for _ in range(25):
+            z = np.clip(b0 + b1 * xz, -30.0, 30.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            vw = wn * np.maximum(p * (1.0 - p), 1e-10)
+            g0 = float(np.sum(wn * p - wy))
+            g1 = float(np.sum((wn * p - wy) * xz)) + 2.0 * l2_n * b1
+            h00 = float(np.sum(vw)) + 1e-9
+            h01 = float(np.sum(vw * xz))
+            h11 = float(np.sum(vw * xz * xz)) + 2.0 * l2_n + 1e-9
+            det = h00 * h11 - h01 * h01
+            if det <= 1e-18:
+                break
+            d0 = (h11 * g0 - h01 * g1) / det
+            d1 = (-h01 * g0 + h00 * g1) / det
+            step = 1.0
+            acc = False
+            for _ in range(10):
+                nb0 = float(np.clip(b0 - step * d0, -20.0, 20.0))
+                nb1 = float(np.clip(b1 - step * d1, 0.0, 15.0))
+                nl = _loss(nb0, nb1)
+                if nl <= cur + 1e-11:
+                    delta = abs(nb0 - b0) + abs(nb1 - b1)
+                    b0, b1, cur = nb0, nb1, nl
+                    acc = (delta >= 1e-7)
+                    break
+                step *= 0.5
+            if not acc:
+                break
+        slope = b1 / sx
+        icpt = b0 - slope * mx
+        return icpt, slope
+
+    def _eval_2fold(fd_in: Dict[int, List[Tuple[float, float, float]]]) -> Tuple[bool, float, float]:
+        dll = 0.0
+        npos = 0.0
+        slopes: List[float] = []
+        for tr, va in ((0, 1), (1, 0)):
+            arr_tr = np.array(fd_in[tr], dtype=np.float64)
+            arr_va = np.array(fd_in[va], dtype=np.float64)
+            x_tr, w_tr, y_tr = arr_tr[:, 0], arr_tr[:, 1], arr_tr[:, 2]
+            x_va, w_va, y_va = arr_va[:, 0], arr_va[:, 1], arr_va[:, 2]
+            pos_tr = float(np.sum(w_tr * y_tr))
+            neg_tr = float(np.sum(w_tr * (1.0 - y_tr)))
+            pos_va = float(np.sum(w_va * y_va))
+            neg_va = float(np.sum(w_va * (1.0 - y_va)))
+            if pos_tr < 5.0 or neg_tr < 5.0 or pos_va < 5.0 or neg_va < 5.0:
+                return False, 0.0, 0.0
+            p0 = float(np.clip(pos_tr / (pos_tr + neg_tr), 1e-5, 1.0 - 1e-5))
+            ll0 = float(np.sum(w_va * (y_va * math.log(p0) + (1.0 - y_va) * math.log(1.0 - p0))))
+            c0, s1 = _fit_weighted_1d(x_tr, w_tr, y_tr)
+            zv = np.clip(c0 + s1 * x_va, -30.0, 30.0)
+            ll1 = -float(np.sum(w_va * (np.logaddexp(0.0, zv) - y_va * zv)))
+            dll += (ll1 - ll0)
+            npos += pos_va
+            slopes.append(s1)
+        ok = (dll > 0.5 * math.log(max(2.0, npos))) and bool(slopes) and (min(slopes) > 1e-7)
+        return ok, (float(np.mean(slopes)) if ok else 0.0), round(dll, 2)
+
+    ic_ok, _, dll_ic = _eval_2fold(fd_seg_ic)
+    if not ic_ok:
+        return False, 0.0, 0.0, dll_ic
+
+    # Linear mean-length leverage weights w_eff = w_raw * (2 * L_mean / (L_mean + L_j)) (O(L_mean * L_j) Hessian leverage).
+    dll_seg = 0.0
+    npos_seg = 0.0
+    gammas: List[float] = []
+    for tr, va in ((0, 1), (1, 0)):
+        arr_tr = np.array(fd_seg_ig[tr], dtype=np.float64)
+        arr_va = np.array(fd_seg_ig[va], dtype=np.float64)
+        pos_lens_tr = arr_tr[arr_tr[:, 2] > 0.5, 3]
+        if len(pos_lens_tr) < 5:
+            return False, 0.0, 0.0, dll_ic
+        l_mean = float(np.mean(pos_lens_tr))
+        w_tr = arr_tr[:, 1] * (2.0 * l_mean / (l_mean + arr_tr[:, 3]))
+        w_va = arr_va[:, 1] * (2.0 * l_mean / (l_mean + arr_va[:, 3]))
+        x_tr, y_tr = arr_tr[:, 0], arr_tr[:, 2]
+        x_va, y_va = arr_va[:, 0], arr_va[:, 2]
+        pos_tr = float(np.sum(w_tr * y_tr)); neg_tr = float(np.sum(w_tr * (1.0 - y_tr)))
+        pos_va = float(np.sum(w_va * y_va)); neg_va = float(np.sum(w_va * (1.0 - y_va)))
+        if pos_tr < 4.0 or neg_tr < 4.0 or pos_va < 4.0 or neg_va < 4.0:
+            return False, 0.0, 0.0, dll_ic
+        p0 = float(np.clip(pos_tr / (pos_tr + neg_tr), 1e-5, 1.0 - 1e-5))
+        ll0 = float(np.sum(w_va * (y_va * math.log(p0) + (1.0 - y_va) * math.log(1.0 - p0))))
+        c0, s1 = _fit_weighted_1d(x_tr, w_tr, y_tr)
+        zv = np.clip(c0 + s1 * x_va, -30.0, 30.0)
+        ll1 = -float(np.sum(w_va * (np.logaddexp(0.0, zv) - y_va * zv)))
+        dll_seg += (ll1 - ll0)
+        npos_seg += pos_va
+        gammas.append(s1)
+
+    seg_ok = (dll_seg > 0.5 * math.log(max(2.0, npos_seg))) and bool(gammas) and (min(gammas) > 1e-7)
+    if not seg_ok:
+        return False, 0.0, round(dll_seg, 2), dll_ic
+    s_int = round(float(min(w_body, w_body * float(np.mean(gammas)))), 6)
+    return (s_int > 0.0), s_int, round(dll_seg, 2), dll_ic
+
+
+def _merge_sorted_intervals(spans: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    if not spans:
+        return [], []
+    sp = sorted((a, b) for a, b in spans if b > a)
+    if not sp:
+        return [], []
+    ms: List[int] = [sp[0][0]]
+    me: List[int] = [sp[0][1]]
+    for a, b in sp[1:]:
+        if a <= me[-1]:
+            if b > me[-1]:
+                me[-1] = b
+        else:
+            ms.append(a); me.append(b)
+    return ms, me
+
+
+def _intervals_overlap(ms: List[int], me: List[int], a: int, b: int) -> bool:
+    """Exact O(log G) check whether [a, b) overlaps any disjoint sorted interval in (ms, me)."""
+    if not ms or b <= a:
+        return False
+    idx = bisect.bisect_right(ms, a)
+    if idx > 0 and me[idx - 1] > a:
+        return True
+    if idx < len(ms) and ms[idx] < b:
+        return True
+    return False
 
 
 class _IndexedFasta:
@@ -519,51 +712,119 @@ def _score_batch_strands_onnx(
     ls_site: List[float],
     pool: Optional[ThreadPoolExecutor],
     scorer_override: Optional[Callable[[np.ndarray, int], np.ndarray]] = None,
-) -> List[Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray], Dict[str, Tuple[np.ndarray, np.ndarray]]]]:
-    """Score a bounded batch of strands in 64-tile chunks across ONE tile-level ThreadPoolExecutor (exact 1t == Nt)."""
+    gcode: int = 1,
+    use_cuda: bool = False,
+    need_ibody: bool = False,
+) -> List[Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]], Dict[str, Tuple[np.ndarray, np.ndarray]]]]:
+    """Score a bounded batch of strands across tile-level CPU ThreadPool or fixed-batch CUDA FP16 (exact 1t == Nt)."""
     flat_tasks: List[Tuple[int, int]] = []
     for idx, arr in enumerate(items):
         for off in range(0, len(arr), core_len):
             flat_tasks.append((idx, off))
 
+    in_name = "dna_oh"
+    in_ch = 4
+    in_f16 = False
+    if sess is not None and scorer_override is None:
+        inp0 = sess.get_inputs()[0]
+        in_name = inp0.name
+        in_f16 = ("float16" in str(inp0.type))
+        if (len(inp0.shape) >= 2 and inp0.shape[1] == 6) or in_name == "dna_oh6":
+            in_ch = 6
+    c_taa = 0.0 if int(gcode) == 6 else 1.0
+    c_tga = 0.0 if int(gcode) == 4 else 1.0
+    lut_use = OH_LUT_F16 if in_f16 else OH_LUT
+    dtype_use = np.float16 if in_f16 else np.float32
+
+    def _build_oh(x: np.ndarray) -> np.ndarray:
+        oh4 = lut_use[x].T
+        if in_ch == 6:
+            oh = np.empty((6, len(x)), dtype=dtype_use)
+            oh[:4, :] = oh4
+            oh[4, :] = c_taa
+            oh[5, :] = c_tga
+            return oh
+        return oh4
+
     def _run_one(task: Tuple[int, int]) -> Tuple[int, int, np.ndarray]:
         idx, off = task
-        arr = items[idx]
-        L = len(arr)
-        t0 = off - margin_len
-        t1 = t0 + tile_len
-        s0 = max(0, t0)
-        s1 = min(L, t1)
-        x = np.full(tile_len, 4, dtype=np.uint8)
+        arr = items[idx]; L = len(arr); clen = min(core_len, L - off)
+        eff_len = tile_len if scorer_override is not None else min(tile_len, ((clen + 2 * margin_len + 63) // 64) * 64)
+        t0 = off - margin_len; t1 = t0 + eff_len
+        s0 = max(0, t0); s1 = min(L, t1)
+        x = np.full(eff_len, 4, dtype=np.uint8)
         if s1 > s0:
             x[s0 - t0 : s0 - t0 + (s1 - s0)] = arr[s0:s1]
         if scorer_override is not None:
-            return idx, off, scorer_override(x, off)[:, margin_len : margin_len + core_len]
-        oh = OH_LUT[x].T[None]
-        lg = sess.run(None, {"dna_oh": oh})[0][0, :, margin_len : margin_len + core_len]
-        return idx, off, lg
+            return idx, off, scorer_override(x, off)[:, margin_len : margin_len + clen]
+        oh = _build_oh(x)[None]
+        lg = sess.run(None, {in_name: oh})[0][0, :, margin_len : margin_len + clen]
+        return idx, off, lg.astype(np.float32, copy=False)
 
     bufs = [
-        (np.zeros(len(a), dtype=np.int8), np.zeros(len(a), dtype=np.int8), np.zeros(len(a), dtype=np.int8))
+        (
+            np.zeros(len(a), dtype=np.int8),
+            np.zeros(len(a), dtype=np.int8),
+            np.zeros(len(a), dtype=np.int8),
+            (np.zeros(len(a), dtype=np.int8) if need_ibody else None),
+        )
         for a in items
     ]
     dp_l: List[List[np.ndarray]] = [[] for _ in items]; ds_l: List[List[np.ndarray]] = [[] for _ in items]
     ap_l: List[List[np.ndarray]] = [[] for _ in items]; as_l: List[List[np.ndarray]] = [[] for _ in items]
     sp_l: List[List[np.ndarray]] = [[] for _ in items]; ss_l: List[List[np.ndarray]] = [[] for _ in items]
 
+    GPU_BS = 8
     for c0 in range(0, len(flat_tasks), 64):
         sub_tasks = flat_tasks[c0 : c0 + 64]
-        if pool is not None and len(sub_tasks) > 1 and scorer_override is None:
+        if use_cuda and sess is not None and scorer_override is None:
+            chunk_outs = []
+            for g0 in range(0, len(sub_tasks), GPU_BS):
+                bt = sub_tasks[g0 : g0 + GPU_BS]
+                nb = len(bt)
+                bx = np.zeros((GPU_BS, in_ch, tile_len), dtype=dtype_use)
+                if in_ch == 6:
+                    bx[:, 4, :] = c_taa; bx[:, 5, :] = c_tga
+                for bi, (idx, off) in enumerate(bt):
+                    arr = items[idx]; L = len(arr)
+                    t0 = off - margin_len; t1 = t0 + tile_len
+                    s0 = max(0, t0); s1 = min(L, t1)
+                    x = np.full(tile_len, 4, dtype=np.uint8)
+                    if s1 > s0:
+                        x[s0 - t0 : s0 - t0 + (s1 - s0)] = arr[s0:s1]
+                    bx[bi, :4, :] = lut_use[x].T
+                out_b = sess.run(None, {in_name: bx})[0][:nb, :, margin_len : margin_len + core_len].astype(np.float32, copy=False)
+                for bi, (idx, off) in enumerate(bt):
+                    chunk_outs.append((idx, off, out_b[bi]))
+        elif pool is not None and len(sub_tasks) > 1 and scorer_override is None:
             chunk_outs = list(pool.map(_run_one, sub_tasks))
         else:
             chunk_outs = [_run_one(tk) for tk in sub_tasks]
+
         for idx, off, lg in chunk_outs:
             arr = items[idx]; L = len(arr); clen = min(core_len, L - off)
-            bf0, bf1, bf2 = bufs[idx]
-            non_cds_l = np.logaddexp(lg[0, :clen], lg[4, :clen])
-            bf0[off : off + clen] = np.clip(np.round((lg[1, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
-            bf1[off : off + clen] = np.clip(np.round((lg[2, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
-            bf2[off : off + clen] = np.clip(np.round((lg[3, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
+            bf0, bf1, bf2, ib0 = bufs[idx]
+            n_ch = int(lg.shape[0])
+            if n_ch == 7:
+                # 7-ch fused v2: [bf0, bf1, bf2, ib0=(Intron-IG), D-ls0, A-ls1, S-ls2]
+                bf0[off : off + clen] = np.clip(np.round(lg[0, :clen] * q_scale), -127, 127).astype(np.int8)
+                bf1[off : off + clen] = np.clip(np.round(lg[1, :clen] * q_scale), -127, 127).astype(np.int8)
+                bf2[off : off + clen] = np.clip(np.round(lg[2, :clen] * q_scale), -127, 127).astype(np.int8)
+                if ib0 is not None:
+                    ib0[off : off + clen] = np.clip(np.round(lg[3, :clen] * q_scale), -127, 127).astype(np.int8)
+            elif n_ch == 6:
+                # 6-ch fused v2 (no intron track): [bf0, bf1, bf2, D-ls0, A-ls1, S-ls2]
+                bf0[off : off + clen] = np.clip(np.round(lg[0, :clen] * q_scale), -127, 127).astype(np.int8)
+                bf1[off : off + clen] = np.clip(np.round(lg[1, :clen] * q_scale), -127, 127).astype(np.int8)
+                bf2[off : off + clen] = np.clip(np.round(lg[2, :clen] * q_scale), -127, 127).astype(np.int8)
+            else:
+                # 9-ch raw: [IG, f0, f1, f2, Intron, D, A, S, E]
+                non_cds_l = np.logaddexp(lg[0, :clen], lg[4, :clen])
+                bf0[off : off + clen] = np.clip(np.round((lg[1, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
+                bf1[off : off + clen] = np.clip(np.round((lg[2, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
+                bf2[off : off + clen] = np.clip(np.round((lg[3, :clen] - non_cds_l) * q_scale), -127, 127).astype(np.int8)
+                if ib0 is not None:
+                    ib0[off : off + clen] = np.clip(np.round((lg[4, :clen] - lg[0, :clen]) * q_scale), -127, 127).astype(np.int8)
             sub = arr[off : min(L, off + clen + 2)]
             if len(sub) < 3:
                 continue
@@ -572,29 +833,28 @@ def _score_batch_strands_onnx(
             dm = np.flatnonzero((b0 == 2) & ((b1 == 3) | (b1 == 1)))
             if len(dm):
                 dp_l[idx].append((off + dm).astype(np.uint32))
-                ds_l[idx].append(np.clip(lg[5, dm] - ls_site[0], -15.0, 15.0).astype(np.float32))
+                ds_l[idx].append(np.clip(lg[4, dm] if n_ch == 7 else (lg[3, dm] if n_ch == 6 else (lg[5, dm] - ls_site[0])), -15.0, 15.0).astype(np.float32))
             am = np.flatnonzero((b0 == 0) & (b1 == 2))
             if len(am):
                 ap_l[idx].append((off + am).astype(np.uint32))
-                as_l[idx].append(np.clip(lg[6, am] - ls_site[1], -15.0, 15.0).astype(np.float32))
+                as_l[idx].append(np.clip(lg[5, am] if n_ch == 7 else (lg[4, am] if n_ch == 6 else (lg[6, am] - ls_site[1])), -15.0, 15.0).astype(np.float32))
             sm = np.flatnonzero(((b0 == 0) | (b0 == 2) | (b0 == 3)) & (b1 == 3) & (b2 == 2))
             if len(sm):
                 sp_l[idx].append((off + sm).astype(np.uint32))
-                ss_l[idx].append(np.clip(lg[7, sm] - ls_site[2], -15.0, 15.0).astype(np.float32))
-        del chunk_outs
+                ss_l[idx].append(np.clip(lg[6, sm] if n_ch == 7 else (lg[5, sm] if n_ch == 6 else (lg[7, sm] - ls_site[2])), -15.0, 15.0).astype(np.float32))
 
-    empty_p = np.zeros(0, dtype=np.uint32)
-    empty_s = np.zeros(0, dtype=np.float32)
-    results = []
+    out = []
     for idx in range(len(items)):
         sites = {
-            "D": (np.concatenate(dp_l[idx]), np.concatenate(ds_l[idx])) if dp_l[idx] else (empty_p, empty_s),
-            "A": (np.concatenate(ap_l[idx]), np.concatenate(as_l[idx])) if ap_l[idx] else (empty_p, empty_s),
-            "S": (np.concatenate(sp_l[idx]), np.concatenate(ss_l[idx])) if sp_l[idx] else (empty_p, empty_s),
+            "D": (np.concatenate(dp_l[idx]) if dp_l[idx] else np.zeros(0, dtype=np.uint32),
+                  np.concatenate(ds_l[idx]) if ds_l[idx] else np.zeros(0, dtype=np.float32)),
+            "A": (np.concatenate(ap_l[idx]) if ap_l[idx] else np.zeros(0, dtype=np.uint32),
+                  np.concatenate(as_l[idx]) if as_l[idx] else np.zeros(0, dtype=np.float32)),
+            "S": (np.concatenate(sp_l[idx]) if sp_l[idx] else np.zeros(0, dtype=np.uint32),
+                  np.concatenate(ss_l[idx]) if ss_l[idx] else np.zeros(0, dtype=np.float32)),
         }
-        results.append((bufs[idx], sites))
-    return results
-
+        out.append((bufs[idx], sites))
+    return out
 
 def run_universal_pipeline(
     core_bin: Path,
@@ -610,14 +870,15 @@ def run_universal_pipeline(
 ) -> Dict[str, object]:
     """Execute the complete symmetric 3-step universal pipeline (plan -> ONNX score real + decoys -> apply)."""
     ort = _load_onnxruntime()
-    mp, meta = _load_bundled_model(model_path)
+    want_cuda = (_scorer_override is None and "CUDAExecutionProvider" in ort.get_available_providers())
+    mp, meta = _load_bundled_model(model_path, prefer_gpu_fp16=want_cuda)
     supported_gc = meta.get("supported_genetic_codes")
     if supported_gc is not None and str(genetic_code).strip().lower() != "auto":
         req_gc = int(genetic_code)
         if req_gc not in supported_gc:
             raise ValueError(
                 f"{meta['model_id']} supports genetic codes {supported_gc} "
-                f"(0 Table-6 genomes in training); requested genetic code {req_gc}. "
+                f"; requested genetic code {req_gc}. "
                 f"Re-run with --model ab-initio (or --gcode 1 if mis-detected on non-ciliate DNA)."
             )
     tile_len = int(meta["tile_len"])
@@ -625,7 +886,10 @@ def run_universal_pipeline(
     margin_len = int(meta["margin_len"])
     q_scale = float(meta["quant_scale"])
     ls_site = [float(x) for x in meta["site_log_shifts"][:3]]
-    n_workers = threads if threads > 0 else max(1, os.cpu_count() or 1)
+    t_req = threads if threads > 0 else max(1, os.cpu_count() or 1)
+    # Folded pure-QOperator INT8 uses ~45 MB/worker (707 MB total @ 16w x 1t arena=False, 0.78s/32 tiles, exact 1t==Nt!)
+    n_workers = min(16, t_req)
+    intra_op = 1
 
     def _cmd_with_out(cmd_in: List[str], tmp_gff: Path, tmp_diag: Path) -> List[str]:
         out_c = list(cmd_in)
@@ -714,7 +978,7 @@ def run_universal_pipeline(
                 _finish_hook("ABSTAIN")
                 raise ValueError(
                     f"{meta['model_id']} supports genetic codes {supported_gc} "
-                    f"(0 Table-6 genomes in training); detected genetic code {gcode}. "
+                    f"; detected genetic code {gcode}. "
                     f"Re-run with --model ab-initio (or --gcode 1 if mis-detected on non-ciliate DNA)."
                 )
             splice_on = bool(cmeta["splicing_on"])
@@ -741,6 +1005,7 @@ def run_universal_pipeline(
             em_da: Dict[Tuple[int, str, str], set] = {}
             em_starts: Dict[Tuple[int, str], List[Tuple[int, int]]] = {}
             em_exons: Dict[Tuple[int, str], List[Tuple[int, int, int]]] = {}
+            em_multi_genes: Dict[Tuple[int, str], List[List[Tuple[int, int]]]] = {}
             em_gene_spans_fwd: Dict[int, List[Tuple[int, int]]] = {}
             genes_tsv = ud / "canon_base_genes.tsv"
             ctgs_meta = cmeta["contigs"]
@@ -755,6 +1020,8 @@ def run_universal_pipeline(
                     em_gene_spans_fwd.setdefault(ci, []).append((raw_ex[0][0], raw_ex[-1][1]))
                     se = raw_ex if st_ch == "+" else [(L - e, L - s) for s, e in reversed(raw_ex)]
                     em_starts.setdefault((ci, st_ch), []).append((se[0][0], se[0][1]))
+                    if len(se) >= 2:
+                        em_multi_genes.setdefault((ci, st_ch), []).append(se)
                     # Track cumulative CDS offset so each exon knows exact reading-frame phase at its start!
                     cum_cds = 0
                     for es, ee in se:
@@ -766,17 +1033,43 @@ def run_universal_pipeline(
             em_da_arr = {k: np.array(sorted(v), dtype=np.uint32) for k, v in em_da.items()}
 
             sess = None
+            use_cuda = False
             if _scorer_override is None:
                 so = ort.SessionOptions()
-                so.intra_op_num_threads = 1
                 so.inter_op_num_threads = 1
-                so.enable_cpu_mem_arena = False
-                providers = (
-                    ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                    if "CUDAExecutionProvider" in ort.get_available_providers()
-                    else ["CPUExecutionProvider"]
-                )
-                sess = ort.InferenceSession(str(mp), sess_options=so, providers=providers)
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                if want_cuda and str(mp).endswith("_fp16.onnx"):
+                    so.intra_op_num_threads = max(1, min(4, t_req))
+                    try:
+                        if hasattr(ort, "preload_dlls"):
+                            ort.preload_dlls(cuda=True, cudnn=True, msvc=False, directory=None)
+                    except Exception:
+                        pass
+                    try:
+                        sess = ort.InferenceSession(
+                            str(mp),
+                            sess_options=so,
+                            providers=[("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}), "CPUExecutionProvider"],
+                        )
+                        use_cuda = ("CUDAExecutionProvider" in sess.get_providers())
+                    except Exception:
+                        sess = None
+                        use_cuda = False
+                    if not use_cuda and model_path is None:
+                        mp, meta = _load_bundled_model(None, prefer_gpu_fp16=False)
+                        sess = None
+                if sess is None:
+                    if model_path is None and gcode == 4:
+                        mp, _ = _load_bundled_model(None, prefer_gpu_fp16=False, gcode=4)
+                    so.intra_op_num_threads = intra_op
+                    so.enable_cpu_mem_arena = False
+                    sess = ort.InferenceSession(str(mp), sess_options=so, providers=["CPUExecutionProvider"])
+                    use_cuda = False
+                if use_cuda:
+                    n_workers = 1
+            if use_cuda and tile_len >= 65536:
+                tile_len = 65024
+                core_len = tile_len - 2 * margin_len
 
             orig_fa = _IndexedFasta(in_fa)
             if len(orig_fa) != len(ctgs_meta):
@@ -787,24 +1080,26 @@ def run_universal_pipeline(
             decoy_fa = _IndexedFasta(decoy_fa_path) if decoy_fa_path.is_file() else None
 
             bt = _IndexedSiteBin(ud / "base_sites.bin")
-            bcal_by_cs: Dict[Tuple[int, int], List[Tuple[int, int, int, float]]] = {}
+            bcal_by_cs: Dict[Tuple[int, int], List[Tuple[int, int, int, int, float]]] = {}
             bcal_p = ud / "base_body_cal.bin"
             if bcal_p.is_file():
                 raw_bc = bcal_p.read_bytes()
                 if len(raw_bc) >= 4:
                     nbc = struct.unpack("<I", raw_bc[:4])[0]
-                    dt_bc = np.dtype([("ci","<u4"),("si","u1"),("fr","u1"),("y","u1"),("pad","u1"),("pos","<u4"),("base_llr","<f4")])
+                    dt_bc = np.dtype([("ci","<u4"),("si","u1"),("fr","u1"),("y","u1"),("pad","u1"),("pos","<u4"),("ncod","<u4"),("base_llr","<f4")])
                     if len(raw_bc) >= 4 + nbc * dt_bc.itemsize:
                         arr_bc = np.frombuffer(raw_bc, dtype=dt_bc, count=nbc, offset=4)
                         for row in arr_bc:
                             bcal_by_cs.setdefault((int(row["ci"]), int(row["si"])), []).append(
-                                (int(row["pos"]), int(row["fr"]), int(row["y"]), float(row["base_llr"]))
+                                (int(row["pos"]), int(row["fr"]), int(row["y"]), int(row["ncod"]), float(row["base_llr"]))
                             )
             fd_bcal: Dict[int, List[List[np.ndarray]]] = {0: [[], [], []], 1: [[], [], []]}
             fd_d: Dict[int, List[List[np.ndarray]]] = {0: [[], [], []], 1: [[], [], []]}
             fd_a: Dict[int, List[List[np.ndarray]]] = {0: [[], [], []], 1: [[], [], []]}
             fd_s: Dict[int, List[List[np.ndarray]]] = {0: [[], [], []], 1: [[], [], []]}
             fd_body: Dict[int, List[List[np.ndarray]]] = {0: [[], [], []], 1: [[], [], []]}
+            fd_seg_ig: Dict[int, List[Tuple[float, float, float, float]]] = {0: [], 1: []}
+            fd_seg_ic: Dict[int, List[Tuple[float, float, float]]] = {0: [], 1: []}
             lag3_stats = _StreamingLag3Stats()
 
             if gcode == 4:
@@ -814,9 +1109,42 @@ def run_universal_pipeline(
             else:
                 stops_set = {(3, 0, 0), (3, 0, 2), (3, 2, 0)}
             n_ctgs = len(ctgs_meta)
+            # Contiguous per-contig spatial-median fold cut from canonical forward EM gene midpoints:
+            # prevents 15-100 bp fold interleaving (0/10 smooth AR(1) leakage) while keeping both folds
+            # populated on asymmetric single-chromosome (chrY-like) and 1-gene-per-contig assemblies.
+            ctg_gene_mids: Dict[int, List[int]] = {}
+            for (g_ci, g_st), s_list in em_starts.items():
+                L_g = int(ctgs_meta[g_ci]["len"])
+                mids_c = ctg_gene_mids.setdefault(g_ci, [])
+                for s0, ex1_e in s_list:
+                    mid_st = (s0 + ex1_e) // 2
+                    mids_c.append(mid_st if g_st == "+" else (L_g - 1 - mid_st))
+            # Fallback to em_exons if em_starts was empty for a contig
+            for (e_ci, e_st), e_list in em_exons.items():
+                if e_ci in ctg_gene_mids:
+                    continue
+                L_g = int(ctgs_meta[e_ci]["len"])
+                mids_c = ctg_gene_mids.setdefault(e_ci, [])
+                for es, ee, _fs in e_list:
+                    mid_st = (es + ee) // 2
+                    mids_c.append(mid_st if e_st == "+" else (L_g - 1 - mid_st))
+            ctg_cut: Dict[int, Optional[int]] = {}
+            for c_i in range(n_ctgs):
+                ms = sorted(ctg_gene_mids.get(c_i, []))
+                if len(ms) >= 2:
+                    xc = ms[len(ms) // 2]
+                    if ms[0] < xc <= ms[-1]:
+                        ctg_cut[c_i] = xc
+                    elif ms[0] < ms[-1]:
+                        ctg_cut[c_i] = (ms[0] + ms[-1] + 1) // 2
+                    else:
+                        ctg_cut[c_i] = None
+                else:
+                    ctg_cut[c_i] = None
 
             dt_rec = np.dtype([("pos", "<u4"), ("sc", "<f4")])
             body_file = ud / "net_fbody.bin"
+            ibody_file = (ud / "net_ibody.bin") if splice_on else None
             sites_file = ud / "net_sites.bin"
             n_body_tracks = 0
             n_site_tracks = 0
@@ -871,23 +1199,34 @@ def run_universal_pipeline(
                     yield cur_db
 
             pool = ThreadPoolExecutor(max_workers=n_workers) if (n_workers > 1 and _scorer_override is None) else None
+            ibf_out = open(ibody_file, "wb") if ibody_file is not None else None
             try:
                 with open(body_file, "wb") as bf_out, open(sites_file, "wb") as sf_out:
                     bf_out.write(struct.pack("<I", 0))
+                    if ibf_out is not None:
+                        ibf_out.write(struct.pack("<I", 0))
                     sf_out.write(struct.pack("<I", 0))
 
                     for batch in _iter_real_batches():
                         scored_b = _score_batch_strands_onnx(
                             sess, [x[3] for x in batch], tile_len, core_len, margin_len, q_scale, ls_site, pool,
                             scorer_override=_scorer_override,
+                            gcode=gcode,
+                            use_cuda=use_cuda,
+                            need_ibody=splice_on,
                         )
-                        for (ci, si, st_ch, arr_st), ((bf0, bf1, bf2), nt_st) in zip(batch, scored_b):
+                        for (ci, si, st_ch, arr_st), ((bf0, bf1, bf2, ib0), nt_st) in zip(batch, scored_b):
                             L = len(arr_st)
                             bk = f"C{ci}|{st_ch}".encode("ascii")
                             bf_out.write(struct.pack("<I", len(bk)))
                             bf_out.write(bk)
                             bf_out.write(struct.pack("<I", L))
                             bf_out.write(memoryview(bf0)); bf_out.write(memoryview(bf1)); bf_out.write(memoryview(bf2))
+                            if ibf_out is not None and ib0 is not None:
+                                ibf_out.write(struct.pack("<I", len(bk)))
+                                ibf_out.write(bk)
+                                ibf_out.write(struct.pack("<I", L))
+                                ibf_out.write(memoryview(ib0))
                             n_body_tracks += 1
 
                             # Always write explicit D/A/S track entries (even if empty) so C++ loud-missing-track check is exact!
@@ -917,21 +1256,118 @@ def run_universal_pipeline(
                                     seg = np.maximum(np.maximum(bf0[gs:ge], bf1[gs:ge]), bf2[gs:ge]).astype(np.float64) / q_scale
                                     lag3_stats.update(seg, arr_st[gs:ge] < 4)
 
+                            # ZERO-RAM, N-gap-safe biological segment-level OOF samples (Intron vs local length-matched IG + Intron vs same-gene CDS)
+                            if splice_on and ib0 is not None:
+                                mgenes = em_multi_genes.get((ci, st_ch))
+                                if mgenes:
+                                    rsp0 = (em_gene_spans_fwd[ci] if si == 0 else [(L - ge, L - gs) for gs, ge in em_gene_spans_fwd[ci]]) if ci in em_gene_spans_fwd else []
+                                    ms0, me0 = _merge_sorted_intervals([(max(0, gs), min(L, ge)) for gs, ge in rsp0])
+                                    ms60, me60 = _merge_sorted_intervals([(max(0, gs - 60), min(L, ge + 60)) for gs, ge in rsp0])
+
+                                    def _slice_ib_acgt(lo: int, hi: int) -> Tuple[float, int]:
+                                        if hi <= lo:
+                                            return 0.0, 0
+                                        m_a = arr_st[lo:hi] < 4
+                                        cnt = int(np.count_nonzero(m_a))
+                                        if cnt == 0:
+                                            return 0.0, 0
+                                        return float(ib0[lo:hi][m_a].astype(np.int64).sum()) / q_scale, cnt
+
+                                    # Sort introns on canonical midpoint for deterministic alternating fold assignment (S2 chrY-safe & RC-exact!)
+                                    cand_rows = []
+                                    for g_exs in mgenes:
+                                        g_lo = max(0, g_exs[0][0]); g_hi = min(L, g_exs[-1][1])
+                                        cds_sum = 0.0; cds_cnt = 0
+                                        for es, ee in g_exs:
+                                            s_e, c_e = _slice_ib_acgt(max(0, es), min(L, ee))
+                                            cds_sum += s_e; cds_cnt += c_e
+                                        if cds_cnt < 15:
+                                            continue
+                                        m_cds_g = cds_sum / float(cds_cnt)
+                                        for k_i in range(len(g_exs) - 1):
+                                            a0 = max(0, g_exs[k_i][1]); a1 = min(L, g_exs[k_i + 1][0])
+                                            if a1 - a0 < 20:
+                                                continue
+                                            s_int_j, w_len = _slice_ib_acgt(a0, a1)
+                                            if w_len < 20:
+                                                continue
+                                            fwd_2m = (a0 + a1) if st_ch == "+" else (2 * L - (a0 + a1))
+                                            cand_rows.append((fwd_2m, a0, a1, g_lo, g_hi, s_int_j, w_len, m_cds_g))
+                                    cand_rows.sort(key=lambda t: (t[0], t[1], t[2]))
+                                    xc_ci = ctg_cut.get(ci)
+                                    for _f2m, a0, a1, g_lo, g_hi, s_int_j, w_len, m_cds_g in cand_rows:
+                                        m_int_j = s_int_j / float(w_len)
+                                        g_mid_f = ((g_lo + g_hi) // 2) if st_ch == "+" else (L - 1 - ((g_lo + g_hi) // 2))
+                                        fl_i = (ci & 1) if xc_ci is None else (0 if g_mid_f < xc_ci else 1)
+                                        step_stride = max(60, w_len // 2)
+                                        ig_hits: List[float] = []
+                                        for (ms_c, me_c, d_init) in ((ms60, me60, 60), (ms0, me0, 0)):
+                                            for sk in range(48):
+                                                dk = d_init + sk * step_stride
+                                                l0 = g_lo - dk - w_len; l1 = g_lo - dk
+                                                r0 = g_hi + dk; r1 = g_hi + dk + w_len
+                                                if l0 < 0 and r1 > L:
+                                                    break
+                                                if l0 >= 0 and not _intervals_overlap(ms_c, me_c, l0, l1):
+                                                    s_l, c_l = _slice_ib_acgt(l0, l1)
+                                                    if c_l == w_len:
+                                                        ig_hits.append(s_l)
+                                                if r1 <= L and not _intervals_overlap(ms_c, me_c, r0, r1):
+                                                    s_r, c_r = _slice_ib_acgt(r0, r1)
+                                                    if c_r == w_len:
+                                                        ig_hits.append(s_r)
+                                                if ig_hits:
+                                                    break
+                                            if ig_hits:
+                                                break
+                                        if not ig_hits and L > w_len:
+                                            st_fb = max(25, w_len // 2)
+                                            for u_l in range(0, L - w_len + 1, st_fb):
+                                                u_r = L - w_len - u_l
+                                                if not _intervals_overlap(ms0, me0, u_l, u_l + w_len):
+                                                    s_l, c_l = _slice_ib_acgt(u_l, u_l + w_len)
+                                                    if c_l == w_len:
+                                                        ig_hits.append(s_l)
+                                                if u_r >= 0 and u_r != u_l and not _intervals_overlap(ms0, me0, u_r, u_r + w_len):
+                                                    s_r, c_r = _slice_ib_acgt(u_r, u_r + w_len)
+                                                    if c_r == w_len:
+                                                        ig_hits.append(s_r)
+                                                if ig_hits:
+                                                    break
+                                        if ig_hits:
+                                            wf = float(w_len)
+                                            fd_seg_ig[fl_i].append((s_int_j, 1.0, 1.0, wf))
+                                            w_each = 1.0 / float(len(ig_hits))
+                                            for s_ig_v in ig_hits:
+                                                fd_seg_ig[fl_i].append((s_ig_v, w_each, 0.0, wf))
+                                            fd_seg_ic[fl_i].append((m_int_j, 1.0, 1.0))
+                                            fd_seg_ic[fl_i].append((m_cds_g, 1.0, 0.0))
+
                             bc_recs = bcal_by_cs.get((ci, si))
                             if bc_recs:
                                 L_c = len(arr_st)
                                 f_x1: List[List[float]] = [[], []]
                                 f_x2: List[List[float]] = [[], []]
                                 f_y:  List[List[float]] = [[], []]
-                                for bpos, bfr, by, bllr in bc_recs:
-                                    if bpos + 62 > L_c: continue
+                                # Sort deterministically on canonical contig midpoint & alternate by class (y=0/1)
+                                # so single chromosomes with uneven gene density or terminal N blocks (e.g. human chrY) never empty a fold!
+                                items_sorted = sorted(
+                                    (
+                                        ((L_c - 1 - (bpos + (ncod * 3) // 2)) if si == 1 else (bpos + (ncod * 3) // 2), bpos, bfr, by, ncod, bllr)
+                                        for (bpos, bfr, by, ncod, bllr) in bc_recs
+                                        if ncod >= 3 and bpos + bfr + ncod * 3 <= L_c
+                                    ),
+                                    key=lambda t: (t[0], t[1], t[2], t[3], t[4]),
+                                )
+                                xc_ci = ctg_cut.get(ci)
+                                for fm, bpos, bfr, by, ncod, bllr in items_sorted:
+                                    end_p = bpos + bfr + ncod * 3
                                     n_sum = (
-                                        float(np.sum(bf0[bpos + bfr : bpos + bfr + 60 : 3]))
-                                        + float(np.sum(bf1[bpos + bfr + 1 : bpos + bfr + 60 : 3]))
-                                        + float(np.sum(bf2[bpos + bfr + 2 : bpos + bfr + 60 : 3]))
-                                    ) / q_scale
-                                    fwd_mid = (L_c - 1 - (bpos + 30)) if si == 1 else (bpos + 30)
-                                    fl = 0 if fwd_mid < (L_c // 2) else 1
+                                        float(np.sum(bf0[bpos + bfr : end_p : 3]))
+                                        + float(np.sum(bf1[bpos + bfr + 1 : end_p : 3]))
+                                        + float(np.sum(bf2[bpos + bfr + 2 : end_p : 3]))
+                                    ) / (q_scale * float(ncod))
+                                    fl = (ci & 1) if xc_ci is None else (0 if fm < xc_ci else 1)
                                     f_x1[fl].append(bllr); f_x2[fl].append(n_sum); f_y[fl].append(float(by))
                                 for fl in (0, 1):
                                     if f_y[fl]:
@@ -994,7 +1430,11 @@ def run_universal_pipeline(
                                             sc_all = np.concatenate([psa, wf1, wf2, nsa])
                                             y_all = np.concatenate([np.ones(len(pa)), np.zeros(len(pa)), np.zeros(len(pa)), np.zeros(len(na))])
                                             fwd_p = p_all if st_ch == "+" else (L - 1 - p_all)
-                                            flds = (fwd_p >= L // 2).astype(np.int32) if n_ctgs == 1 else ((ci + (fwd_p >= L // 2).astype(np.int32)) & 1)
+                                            xc_ci = ctg_cut.get(ci)
+                                            if xc_ci is None:
+                                                flds = np.full(len(p_all), ci & 1, dtype=np.int32)
+                                            else:
+                                                flds = (fwd_p >= xc_ci).astype(np.int32)
                                             for fl in (0, 1):
                                                 mf = flds == fl
                                                 if np.any(mf):
@@ -1019,7 +1459,11 @@ def run_universal_pipeline(
                                     pm, sbm, snm = pb[m], sb[m], sn[idx[m]]
                                     ym = np.isin(pm, em_da_arr.get((ci, kc, st_ch), np.zeros(0, dtype=np.uint32))).astype(np.float64)
                                     fwd_p = pm if st_ch == "+" else (L - 1 - pm)
-                                    flds = (fwd_p >= L // 2).astype(np.int32) if n_ctgs == 1 else ((ci + (fwd_p >= L // 2).astype(np.int32)) & 1)
+                                    xc_ci = ctg_cut.get(ci)
+                                    if xc_ci is None:
+                                        flds = np.full(len(pm), ci & 1, dtype=np.int32)
+                                    else:
+                                        flds = (fwd_p >= xc_ci).astype(np.int32)
                                     if len(pm) > 200000:
                                         h = ((np.minimum(fwd_p, L - 1 - fwd_p).astype(np.uint64) * 2654435761) >> 16) % max(1, len(pm) // 100000)
                                         km = (ym == 1.0) | (h == 0)
@@ -1036,7 +1480,9 @@ def run_universal_pipeline(
                             if slist and kb_s in bt:
                                 pb, sb = bt[kb_s]; pn, sn = nt_st["S"]
                                 if len(pb) > 0 and len(pn) > 0:
-                                    for s0, ex1_end in slist:
+                                    slist_ord = sorted(slist, key=lambda t: (t[0] if st_ch == "+" else (L - 1 - t[0]), t[0], t[1]))
+                                    xc_ci = ctg_cut.get(ci)
+                                    for s0, ex1_end in slist_ord:
                                         ib0 = int(np.searchsorted(pb, s0))
                                         in0 = int(np.searchsorted(pn, s0))
                                         if ib0 >= len(pb) or pb[ib0] != s0 or in0 >= len(pn) or pn[in0] != s0:
@@ -1061,8 +1507,8 @@ def run_universal_pipeline(
                                         if int(np.sum(nm)) < 2:
                                             continue
                                         c_pos = sub_pb[nm]; c_sb = sub_sb[nm].astype(np.float64); c_sn = sn[ni[nm]].astype(np.float64)
-                                        fp_s = s0 if st_ch == "+" else (L - 1 - s0)
-                                        fl = (1 if fp_s >= L // 2 else 0) if n_ctgs == 1 else ((ci + (1 if fp_s >= L // 2 else 0)) & 1)
+                                        s_fwd = s0 if st_ch == "+" else (L - 1 - s0)
+                                        fl = (ci & 1) if xc_ci is None else (0 if s_fwd < xc_ci else 1)
                                         fd_s[fl][0].append(c_sb)
                                         fd_s[fl][1].append(c_sn)
                                         fd_s[fl][2].append((c_pos == s0).astype(np.float64))
@@ -1073,14 +1519,22 @@ def run_universal_pipeline(
                         scored_db = _score_batch_strands_onnx(
                             sess, [x[2] for x in dbatch], tile_len, core_len, margin_len, q_scale, ls_site, pool,
                             scorer_override=_scorer_override,
+                            gcode=gcode,
+                            use_cuda=use_cuda,
+                            need_ibody=splice_on,
                         )
-                        for (d_name, st_ch, arr_st), ((bf0, bf1, bf2), nt_st) in zip(dbatch, scored_db):
+                        for (d_name, st_ch, arr_st), ((bf0, bf1, bf2, ib0), nt_st) in zip(dbatch, scored_db):
                             L_d = len(arr_st)
                             bk = f"{d_name}|{st_ch}".encode("ascii")
                             bf_out.write(struct.pack("<I", len(bk)))
                             bf_out.write(bk)
                             bf_out.write(struct.pack("<I", L_d))
                             bf_out.write(memoryview(bf0)); bf_out.write(memoryview(bf1)); bf_out.write(memoryview(bf2))
+                            if ibf_out is not None and ib0 is not None:
+                                ibf_out.write(struct.pack("<I", len(bk)))
+                                ibf_out.write(bk)
+                                ibf_out.write(struct.pack("<I", L_d))
+                                ibf_out.write(memoryview(ib0))
                             n_body_tracks += 1
                             for kc in ("D", "A", "S"):
                                 pa, sa = nt_st[kc]
@@ -1095,9 +1549,14 @@ def run_universal_pipeline(
 
                     bf_out.seek(0)
                     bf_out.write(struct.pack("<I", n_body_tracks))
+                    if ibf_out is not None:
+                        ibf_out.seek(0)
+                        ibf_out.write(struct.pack("<I", n_body_tracks))
                     sf_out.seek(0)
                     sf_out.write(struct.pack("<I", n_site_tracks))
             finally:
+                if ibf_out is not None:
+                    ibf_out.close()
                 if pool is not None:
                     pool.shutdown(wait=True)
 
@@ -1113,7 +1572,11 @@ def run_universal_pipeline(
             base_body_scale = round(1.0 - w_body, 4)
             l_cds = round(w_body * l_cds_unit, 6)
 
-            floor_off = 1 if (w_donor > 0.0 or w_acceptor > 0.0 or w_start > 0.0 or l_cds > 0.0) else 0
+            int_ok, s_int, int_seg_dll, int_ic_dll = (
+                _fit_2fold_oof_segment_sint(fd_seg_ig, fd_seg_ic, w_body)
+                if (splice_on and w_body > 0.0) else (False, 0.0, 0.0, 0.0)
+            )
+            floor_off = 1 if (w_donor > 0.0 or w_acceptor > 0.0 or w_start > 0.0 or l_cds > 0.0 or s_int > 0.0) else 0
             calib_info: Dict[str, object] = {
                 "model_mode": "universal",
                 "universal_abstained": (floor_off == 0),
@@ -1125,6 +1588,12 @@ def run_universal_pipeline(
                 "universal_l_cds": l_cds,
                 "universal_tau_ar1": tau_ar1,
                 "universal_body_oof_dll": body_dll,
+                "universal_int_ok": int_ok,
+                "universal_s_int": s_int,
+                "universal_int_seg_dll": int_seg_dll,
+                "universal_int_ic_dll": int_ic_dll,
+                "universal_ibody_written": bool(ibody_file is not None and ibody_file.is_file()),
+                "universal_provider": (sess.get_providers()[0] if sess is not None else "override"),
             }
             if floor_off == 0:
                 _finish_hook("ABSTAIN")
@@ -1133,11 +1602,11 @@ def run_universal_pipeline(
 
             (ud / "params.txt").write_text(
                 f"w_donor={w_donor}\nw_acceptor={w_acceptor}\nw_start={w_start}\nl_cds={l_cds}\nbase_body_scale={base_body_scale}\n"
-                f"quant_scale={q_scale}\nfloor_off={floor_off}\n",
+                f"quant_scale={q_scale}\nfloor_off={floor_off}\ns_int={s_int}\n",
                 encoding="utf-8",
             )
 
-            del bt, fd_d, fd_a, fd_s, fd_body, fd_bcal, bcal_by_cs
+            del bt, fd_d, fd_a, fd_s, fd_body, fd_bcal, bcal_by_cs, fd_seg_ig, fd_seg_ic
             _finish_hook("APPLY")
             _publish_outputs(apply_gff, apply_diag)
             return calib_info

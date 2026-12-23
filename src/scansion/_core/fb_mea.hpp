@@ -1,3 +1,4 @@
+#include <cstddef>
 #pragma once
 #include "intron_dp.hpp"
 #include <algorithm>
@@ -165,7 +166,7 @@ struct SOEIntronBank {
             }
         }
         if (dq_head >= 4096) {
-            dq.erase(dq.begin(), dq.begin() + ptrdiff_t(dq_head));
+            dq.erase(dq.begin(), dq.begin() + std::ptrdiff_t(dq_head));
             dq_head = 0;
         }
     }
@@ -211,7 +212,8 @@ inline DecodeResult decode_strand_fb_mea(
     const SOEIntronKernel* pre_kn = nullptr,
     double* out_logz_fwd = nullptr,
     double* out_logz_bwd = nullptr,
-    bool floor_off = false
+    bool floor_off = false,
+    const double* intron_pref = nullptr
 ) {
     // Computational sparsification thresholds (zero effect on evidence-supported sites):
     //   SITE_BND_FLOOR = -3.0 nats (~5% Kraft-calibrated LLR vs background)
@@ -268,6 +270,9 @@ inline DecodeResult decode_strand_fb_mea(
         if (pos < size_t(f) + 3) return 0;
         size_t k = (pos - size_t(f)) / 3;
         return std::min(k, pref.pref[f].size() - 1);
+    };
+    auto int_body = [&](uint32_t d_pos, uint32_t a_end) noexcept -> double {
+        return (intron_pref && a_end > d_pos) ? (intron_pref[a_end] - intron_pref[d_pos]) : 0.0;
     };
 
     SOEIntronKernel kn_local;
@@ -416,9 +421,10 @@ inline DecodeResult decode_strand_fb_mea(
                 pta_f.frame = -1;
                 pta_f.entries.clear();
             }
+            const double ip_d_fwd = intron_pref ? intron_pref[x] : 0.0;
             for (int s = 0; s < 6; ++s) {
                 alpha_don_out[size_t(di) * 6 + s] = sig_sum[s];
-                if (sig_sum[s] > NEG_INF * 0.5) bank[s].enqueue(x, sig_sum[s]);
+                if (sig_sum[s] > NEG_INF * 0.5) bank[s].enqueue(x, sig_sum[s] - ip_d_fwd);
             }
             const bool need_c = (e.flags & 1) && (ev_by_don.count(x) > 0);
             if (need_c) {
@@ -448,7 +454,9 @@ inline DecodeResult decode_strand_fb_mea(
                 if (!sigma_allows_acceptor(s, seq.data(), as, L, gcode)) continue;
                 const int ph = SIGMA_PHASE[s];
                 const int fn = exon_frame_after_intron(as, ph);
+                const double ip_as_fwd = intron_pref ? intron_pref[as] : 0.0;
                 double ain = bank[s].query(as);
+                if (ain > NEG_INF * 0.5) ain += ip_as_fwd;
                 if (ev_it != ev.evid_introns_by_acc.end()) {
                     for (const auto& [d_pos, req_ph, log_bf] : ev_it->second) {
                         if (req_ph >= 0 && req_ph != ph) continue;
@@ -458,10 +466,11 @@ inline DecodeResult decode_strand_fb_mea(
                         if (ad <= NEG_INF * 0.5) continue;
                         const int ilen = int(as) - int(d_pos);
                         const double lp = kn.log_prob(ilen);
+                        const double ib = int_body(d_pos, as);
                         if (lp > NEG_INF * 0.5) {
-                            if (log_bf > 1e-6f) ain = fb_logaddexp(ain, ad + lp + std::log(std::expm1(double(log_bf))));
+                            if (log_bf > 1e-6f) ain = fb_logaddexp(ain, ad + lp + ib + std::log(std::expm1(double(log_bf))));
                         } else {
-                            ain = fb_logaddexp(ain, ad - 14.0 + double(log_bf));
+                            ain = fb_logaddexp(ain, ad - 14.0 + ib + double(log_bf));
                         }
                     }
                 }
@@ -480,7 +489,7 @@ inline DecodeResult decode_strand_fb_mea(
                     if (cit == ev_don_anc.end() || cit->second <= NEG_INF * 0.5) continue;
                     const int ilen = int(as) - int(d_pos);
                     const double lp = kn.log_prob(ilen);
-                    const double w_int = (lp > NEG_INF * 0.5) ? (lp + double(log_bf)) : (-14.0 + double(log_bf));
+                    const double w_int = ((lp > NEG_INF * 0.5) ? (lp + double(log_bf)) : (-14.0 + double(log_bf))) + int_body(d_pos, as);
                     ncin = fb_logaddexp(ncin, cit->second + w_int);
                 }
                 if (ncin > NEG_INF * 0.5) {
@@ -621,8 +630,10 @@ inline DecodeResult decode_strand_fb_mea(
             const uint32_t rd = rev_r(x);
             auto ev_it = (e.flags & 1) ? ev_by_don.find(x) : ev_by_don.end();
             double bout[6] = {NEG_INF, NEG_INF, NEG_INF, NEG_INF, NEG_INF, NEG_INF};
+            const double ip_d_bwd = intron_pref ? intron_pref[x] : 0.0;
             for (int s = 0; s < 6; ++s) {
                 double v = bank[s].query(rd);
+                if (v > NEG_INF * 0.5) v -= ip_d_bwd;
                 if (ev_it != ev_by_don.end()) {
                     const int ph = SIGMA_PHASE[s];
                     for (const auto& [a_pos, req_ph, log_bf] : ev_it->second) {
@@ -633,10 +644,11 @@ inline DecodeResult decode_strand_fb_mea(
                         if (ba <= NEG_INF * 0.5) continue;
                         const int ilen = int(a_pos + 2) - int(x);
                         const double lp = kn.log_prob(ilen);
+                        const double ib = int_body(x, a_pos + 2);
                         if (lp > NEG_INF * 0.5) {
-                            if (log_bf > 1e-6f) v = fb_logaddexp(v, ba + lp + std::log(std::expm1(double(log_bf))));
+                            if (log_bf > 1e-6f) v = fb_logaddexp(v, ba + lp + ib + std::log(std::expm1(double(log_bf))));
                         } else {
-                            v = fb_logaddexp(v, ba - 14.0 + double(log_bf));
+                            v = fb_logaddexp(v, ba - 14.0 + ib + double(log_bf));
                         }
                     }
                 }
@@ -674,7 +686,7 @@ inline DecodeResult decode_strand_fb_mea(
                         if (cit == ev_acc_bnc.end() || cit->second <= NEG_INF * 0.5) continue;
                         const int ilen = int(a_pos + 2) - int(x);
                         const double lp = kn.log_prob(ilen);
-                        const double w_int = (lp > NEG_INF * 0.5) ? (lp + double(log_bf)) : (-14.0 + double(log_bf));
+                        const double w_int = ((lp > NEG_INF * 0.5) ? (lp + double(log_bf)) : (-14.0 + double(log_bf))) + int_body(x, a_pos + 2);
                         ncb = fb_logaddexp(ncb, cit->second + w_int);
                     }
                 }
@@ -758,7 +770,8 @@ inline DecodeResult decode_strand_fb_mea(
                 if (bout_f[fn] <= NEG_INF * 0.5) continue;
                 const double bin = bout_f[fn] + a_base;
                 bin_arr[s] = bin;
-                bank[s].enqueue(ra, bin);
+                const double ip_as_bwd = intron_pref ? intron_pref[as] : 0.0;
+                bank[s].enqueue(ra, bin + ip_as_bwd);
                 const double ain = alpha_acc_in[size_t(ai) * 6 + s];
                 if (ain > NEG_INF * 0.5 && (ain + bin - logZ) >= log_pkeep) {
                     const double pp = std::min(1.0, std::exp(ain + bin - logZ));
@@ -866,7 +879,7 @@ inline DecodeResult decode_strand_fb_mea(
         return (uint64_t(uint32_t(idx)) << 3) | uint64_t(sig);
     };
 
-    struct MEAIntron { int dnode; int anode; double post; double llr; float ev_bf; float rna_ev_bf; };
+    struct MEAIntron { int dnode; int anode; double post; double llr; double ib; float ev_bf; float rna_ev_bf; };
     std::vector<MEAIntron> cand_introns;
     cand_introns.reserve(std::min<size_t>(4096, cand_exons.size()));
 
@@ -906,7 +919,7 @@ inline DecodeResult decode_strand_fb_mea(
                         if (apos == ha.pos && (rph < 0 || rph == ph) && lbf > best_bf) best_bf = lbf;
                     }
                 }
-                const double lp = kn.log_prob(int(ilen));
+                const double lp = kn.log_prob(int(ilen)) + int_body(hd.pos, ha.pos + 2);
                 const double logp = hd.alpha_out + lp + double(best_bf) + ha.beta_in - logZ;
                 if (logp >= log_pkeep) {
                     float rna_bf = 0.0f;
@@ -914,7 +927,7 @@ inline DecodeResult decode_strand_fb_mea(
                         auto rit = ev.rna_junc_map.find(StrandEvidence::pack_pair(hd.pos, ha.pos));
                         if (rit != ev.rna_junc_map.end()) rna_bf = std::min(best_bf, rit->second);
                     }
-                    cand_introns.push_back({dn_ids[u], an_ids[v], std::min(1.0, std::exp(logp)), lp + double(best_bf), best_bf, rna_bf});
+                    cand_introns.push_back({dn_ids[u], an_ids[v], std::min(1.0, std::exp(logp)), lp + double(best_bf), int_body(hd.pos, ha.pos + 2), best_bf, rna_bf});
                 }
             }
             if (has_ev_d) {
@@ -926,6 +939,7 @@ inline DecodeResult decode_strand_fb_mea(
                         if (has[v].pos == apos) {
                             double lp = kn.log_prob(ilen);
                             if (lp <= NEG_INF * 0.5) lp = -14.0;
+                            lp += int_body(hd.pos, apos + 2);
                             const double logp = hd.alpha_out + lp + double(lbf) + has[v].beta_in - logZ;
                             if (logp >= log_pkeep) {
                                 float rna_bf = 0.0f;
@@ -933,7 +947,7 @@ inline DecodeResult decode_strand_fb_mea(
                                     auto rit = ev.rna_junc_map.find(StrandEvidence::pack_pair(hd.pos, apos));
                                     if (rit != ev.rna_junc_map.end()) rna_bf = std::min(lbf, rit->second);
                                 }
-                                cand_introns.push_back({dn_ids[u], an_ids[v], std::min(1.0, std::exp(logp)), lp + double(lbf), lbf, rna_bf});
+                                cand_introns.push_back({dn_ids[u], an_ids[v], std::min(1.0, std::exp(logp)), lp + double(lbf), int_body(hd.pos, apos + 2), lbf, rna_bf});
                             }
                             break;
                         }
@@ -1061,15 +1075,19 @@ inline DecodeResult decode_strand_fb_mea(
     auto finish = [&]() {
         if (!cur_g.exons.empty()) {
             size_t tot = 0, cum = 0;
-            double cod = 0.0;
+            double cod = 0.0, uex_tot = 0.0;
             for (const auto& [s, e] : cur_g.exons) {
                 tot += (e > s) ? (e - s) : 0;
                 const int rem = (3 - int(cum % 3)) % 3;
                 const int ef = int((s + rem) % 3);
-                cod += pref.query(ef, s, e);
+                const double raw_q = pref.query(ef, s, e);
+                const double pure_q = pref.query_pure_coding(ef, s, e);
+                cod += pure_q;
+                uex_tot += (raw_q - pure_q);
                 cum += (e - s);
             }
             cur_g.coding_nats = cod;
+            cur_g.score_nats -= uex_tot;
             if (strand_char == '-') {
                 std::vector<std::pair<uint32_t, uint32_t>> fwd;
                 fwd.reserve(cur_g.exons.size());
@@ -1088,7 +1106,7 @@ inline DecodeResult decode_strand_fb_mea(
         const auto& t = tr[tid];
         if (t.is_intron) {
             if (in_g) {
-                cur_g.score_nats += cand_introns[t.idx].llr;
+                cur_g.score_nats += cand_introns[t.idx].llr - cand_introns[t.idx].ib;
                 cur_g.evidence_nats += double(cand_introns[t.idx].ev_bf); cur_g.rna_evidence_nats += double(cand_introns[t.idx].rna_ev_bf);
             }
         } else {
